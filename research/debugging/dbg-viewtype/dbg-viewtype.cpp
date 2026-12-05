@@ -1,260 +1,347 @@
 //
+#include <c/stdinc.h>
+#include <cpp/Format/Debug/DWARF.hpp>
+#include <c/file.h>
+#include <c/consio.h>
+#include <c/format/ELF.h>
+#include <c/ustring.h>
 #undef _ASM
-#include <fcntl.h>
-#include <libelf.h>
-#include <unistd.h>
-#include <libdwarf/dwarf.h>
-#include <libdwarf/libdwarf.h>
-#include <iostream>
+#include <stddef.h>
+#include <stdio.h>
+#include <string>
 #include <unordered_map>
 #include <vector>
-#include <iomanip>
-#include <fstream>
 
-// 存储提取出的 DIE 信息
-struct DieInfo {
-    Dwarf_Half tag = 0;
-    std::string name;
-    Dwarf_Off type_offset = 0;      // 依赖类型的偏移量 (DW_AT_type)
-    Dwarf_Unsigned mem_offset = 0;  // 结构体成员的相对偏移 (DW_AT_data_member_location)
-    Dwarf_Addr addr = 0;            // 全局变量的绝对地址 (DW_AT_location)
-    bool has_addr = false;          // 标记是否真的是全局/静态变量
-    
-    Dwarf_Off parent_offset = 0;    // 父节点偏移
-    std::vector<Dwarf_Off> children; // 子节点偏移列表
+// System V ABI section tables; ELF constants and layouts come from Unisym's ELF.h.
+class DebugSectionInput final : public uni::DwarfInputInterface {
+	struct Section {
+		uint64 Name, Type, Flags, Offset, Size, Link;
+	};
+	uni::HostFile File;
+	uint64 FileSize = 0;
+	uint64 TableOffset = 0;
+	uint64 EntrySize = 0;
+	bool Image64 = false;
+	bool LittleEndian = true;
+	const char* Error = nullptr;
+	Section DebugSections[static_cast<unsigned>(uni::DwarfSectionKind::Count)] {};
+	bool Present[static_cast<unsigned>(uni::DwarfSectionKind::Count)] {};
+	std::vector<byte> Bytes[static_cast<unsigned>(uni::DwarfSectionKind::Count)];
 
-	Dwarf_Signed upper_bound = -1;// 存储数组的最大索引 'Arr[MAX]'
-    Dwarf_Unsigned byte_size = 0;   // 结构体或类型的总字节数 (DW_AT_byte_size)
+	bool Fail(const char* message) { Error = message; return false; }
+	bool Read(uint64 offset, void* destination, uint64 size)
+	{
+		if (offset > FileSize || size > FileSize - offset ||
+			offset > static_cast<stduint>(-1) || size > static_cast<stduint>(-1))
+			return Fail("ELF data extends beyond the file or host address space");
+		return File.Read(static_cast<stduint>(offset), destination, static_cast<stduint>(size)) ||
+			Fail("Cannot read ELF input");
+	}
+	uint64 Number(const byte* data, stduint offset32, stduint offset64,
+		uint8 width32, uint8 width64) const
+	{
+		stduint offset = Image64 ? offset64 : offset32;
+		uint8 width = Image64 ? width64 : width32;
+		uint64 result = 0;
+		for (unsigned index = 0; index < width; ++index) {
+			unsigned shift = LittleEndian ? index * 8 : (width - 1 - index) * 8;
+			result |= static_cast<uint64>(data[offset + index]) << shift;
+		}
+		return result;
+	}
+	bool ReadHeader(uint64 index, Section& section)
+	{
+		byte data[sizeof(Elf64_Shdr)] {};
+		if (index > (UINT64_MAX - TableOffset) / EntrySize ||
+			!Read(TableOffset + index * EntrySize, data, Image64 ? sizeof(Elf64_Shdr) : sizeof(Elf32_Shdr)))
+			return false;
+		section.Name = Number(data, offsetof(Elf32_Shdr, sh_name), offsetof(Elf64_Shdr, sh_name), 4, 4);
+		section.Type = Number(data, offsetof(Elf32_Shdr, sh_type), offsetof(Elf64_Shdr, sh_type), 4, 4);
+		section.Flags = Number(data, offsetof(Elf32_Shdr, sh_flags), offsetof(Elf64_Shdr, sh_flags), 4, 8);
+		section.Offset = Number(data, offsetof(Elf32_Shdr, sh_offset), offsetof(Elf64_Shdr, sh_offset), 4, 8);
+		section.Size = Number(data, offsetof(Elf32_Shdr, sh_size), offsetof(Elf64_Shdr, sh_size), 4, 8);
+		section.Link = Number(data, offsetof(Elf32_Shdr, sh_link), offsetof(Elf64_Shdr, sh_link), 4, 4);
+		return true;
+	}
+
+public:
+	explicit DebugSectionInput(const char* path) : File(path, uni::FileOpenType::Read) {}
+	const char* getError() const { return Error ? Error : "Unknown input error"; }
+	bool getLittleEndian() const { return LittleEndian; }
+
+	bool Initialize()
+	{
+		if (!File || !File.getSize(FileSize)) return Fail("Cannot open input file or read its size");
+		byte header[sizeof(Elf64_Ehdr)] {};
+		if (!Read(0, header, EI_NIDENT)) return false;
+		if (header[EI_MAG0] != ELFMAG0 || header[EI_MAG1] != ELFMAG1 ||
+			header[EI_MAG2] != ELFMAG2 || header[EI_MAG3] != ELFMAG3)
+			return Fail("This input adapter requires an ELF executable or shared object");
+		if ((header[EI_CLASS] != ELFCLASS32 && header[EI_CLASS] != ELFCLASS64) ||
+			(header[EI_DATA] != ELFDATA2LSB && header[EI_DATA] != ELFDATA2MSB) ||
+			header[EI_VERSION] != EV_CURRENT)
+			return Fail("Unsupported ELF identification");
+		Image64 = header[EI_CLASS] == ELFCLASS64;
+		LittleEndian = header[EI_DATA] == ELFDATA2LSB;
+		if (!Read(0, header, Image64 ? sizeof(Elf64_Ehdr) : sizeof(Elf32_Ehdr))) return false;
+		uint64 type = Number(header, offsetof(Elf32_Ehdr, e_type), offsetof(Elf64_Ehdr, e_type), 2, 2);
+		if (type != ET_EXEC && type != ET_DYN)
+			return Fail("Link the input first: relocatable-object debug relocations are not supported");
+		TableOffset = Number(header, offsetof(Elf32_Ehdr, e_shoff), offsetof(Elf64_Ehdr, e_shoff), 4, 8);
+		EntrySize = Number(header, offsetof(Elf32_Ehdr, e_shentsize), offsetof(Elf64_Ehdr, e_shentsize), 2, 2);
+		uint64 count = Number(header, offsetof(Elf32_Ehdr, e_shnum), offsetof(Elf64_Ehdr, e_shnum), 2, 2);
+		uint64 names_index = Number(header, offsetof(Elf32_Ehdr, e_shstrndx), offsetof(Elf64_Ehdr, e_shstrndx), 2, 2);
+		if (!TableOffset || EntrySize < (Image64 ? sizeof(Elf64_Shdr) : sizeof(Elf32_Shdr)))
+			return Fail("Missing or invalid ELF section table");
+		Section zero;
+		if (!ReadHeader(0, zero)) return false;
+		if (!count) count = zero.Size;
+		// SHN_XINDEX = 0xffff, SHF_COMPRESSED = 1 << 11 (System V ABI; glibc elf.h).
+		if (names_index == 0xffff) names_index = zero.Link;
+		if (TableOffset > FileSize || count > (FileSize - TableOffset) / EntrySize ||
+			!names_index || names_index >= count)
+			return Fail("Invalid ELF section count or name-table index");
+		Section names_header;
+		if (!ReadHeader(names_index, names_header)) return false;
+		if (names_header.Type != SHT_STRTAB || !names_header.Size ||
+			names_header.Size > static_cast<stduint>(-1) || names_header.Size > FileSize)
+			return Fail("Invalid ELF section-name table");
+		std::vector<byte> names(static_cast<stduint>(names_header.Size));
+		if (!Read(names_header.Offset, names.data(), names_header.Size)) return false;
+		const char* section_names[] = {
+			".debug_aranges", ".debug_pubnames", ".debug_info", ".debug_abbrev",
+			".debug_line", ".debug_frame", ".debug_loc", ".debug_str", ".debug_types"
+		};
+		static_assert(sizeof(section_names) / sizeof(section_names[0]) ==
+			static_cast<unsigned>(uni::DwarfSectionKind::Count), "Update DWARF section names");
+		for (uint64 index = 1; index < count; ++index) {
+			Section section;
+			if (!ReadHeader(index, section)) return false;
+			if (section.Name >= names.size()) return Fail("Invalid ELF section-name offset");
+			const char* name = reinterpret_cast<const char*>(names.data() + section.Name);
+			uint64 end = section.Name;
+			while (end < names.size() && names[static_cast<stduint>(end)]) ++end;
+			if (end == names.size()) return Fail("Unterminated ELF section name");
+			if (!StrCompareN(name, ".zdebug_", 8))
+				return Fail("Compressed DWARF sections are not supported; decompress the input first");
+			for (unsigned kind = 0; kind < static_cast<unsigned>(uni::DwarfSectionKind::Count); ++kind) {
+				if (StrCompare(name, section_names[kind])) continue;
+				if (Present[kind]) return Fail("Duplicate DWARF section");
+				if (section.Type != SHT_PROGBITS || (section.Flags & (1U << 11)))
+					return Fail("Unsupported or compressed DWARF section");
+				if (section.Offset > FileSize || section.Size > FileSize - section.Offset ||
+					section.Size > static_cast<stduint>(-1)) return Fail("Invalid DWARF section extent");
+				DebugSections[kind] = section;
+				Present[kind] = true;
+			}
+		}
+		if (!Present[static_cast<unsigned>(uni::DwarfSectionKind::Info)] ||
+			!DebugSections[static_cast<unsigned>(uni::DwarfSectionKind::Info)].Size)
+			return Fail("No DWARF information present in input");
+		return true;
+	}
+
+	uni::DwarfLookupResult GetSection(uni::DwarfSectionKind kind, uni::DwarfInputSection& section) override
+	{
+		unsigned index = static_cast<unsigned>(kind);
+		if (index >= static_cast<unsigned>(uni::DwarfSectionKind::Count)) return uni::DwarfLookupResult::Error;
+		if (!Present[index]) return uni::DwarfLookupResult::Absent;
+		const Section& source = DebugSections[index];
+		if (Bytes[index].empty() && source.Size) {
+			Bytes[index].resize(static_cast<stduint>(source.Size));
+			if (!Read(source.Offset, Bytes[index].data(), source.Size)) return uni::DwarfLookupResult::Error;
+		}
+		section = { Bytes[index].data(), source.Size };
+		return uni::DwarfLookupResult::Success;
+	}
 };
 
-// 全局的 DIE 映射表：Key 为全局偏移量
-std::unordered_map<Dwarf_Off, DieInfo> die_map;
+using namespace uni;
 
-// sudo pacman -S libdwarf
+struct DieInfo {
+	uint64 tag = 0;
+	std::string name;
+	uint64 type_offset = 0;
+	uint64 mem_offset = 0;
+	uint64 byte_size = 0;
+	uint64 addr = 0;
+	uint64 parent_offset = 0;
+	uint64 specification = 0;
+	uint64 origin = 0;
+	uint64 element_count = 0;
+	std::vector<uint64> children;
+	bool has_type = false;
+	bool has_offset = false;
+	bool has_size = false;
+	bool has_addr = false;
+	bool has_count = false;
+	bool declaration = false;
+	bool bitfield = false;
+	uint8 resolution = 0;
+};
 
-void process_die_data(Dwarf_Debug dbg, Dwarf_Die die, DieInfo& info);
+// Offsets are section-global, so references across compilation units remain distinct.
+std::unordered_map<uint64, DieInfo> die_map;
+static const char* type_error = nullptr;
 
-void traverse_die(Dwarf_Debug dbg, Dwarf_Die die, Dwarf_Off parent_offset) {
-	Dwarf_Error err = nullptr;
-	Dwarf_Off current_offset;
-	dwarf_dieoffset(die, &current_offset, &err);
-
-	// 将当前 DIE 注册到全局 Map 中，并建立父子双向链接
-	die_map[current_offset].parent_offset = parent_offset;
-	if (parent_offset != 0) {
-		die_map[parent_offset].children.push_back(current_offset);
-	}
-
-	// 解析并存储当前节点数据
-	process_die_data(dbg, die, die_map[current_offset]);
-
-	// 递归子节点
-	Dwarf_Die child_die = nullptr;
-	if (dwarf_child(die, &child_die, &err) == DW_DLV_OK) {
-		traverse_die(dbg, child_die, current_offset); // 传入 current_offset 作为父节点
-
-		// 遍历兄弟节点
-		Dwarf_Die sibling_die = nullptr;
-		while (dwarf_siblingof_b(dbg, child_die, true, &sibling_die, &err) == DW_DLV_OK) {
-			traverse_die(dbg, sibling_die, current_offset);
-			dwarf_dealloc(dbg, child_die, DW_DLA_DIE);
-			child_die = sibling_die;
-		}
-		dwarf_dealloc(dbg, child_die, DW_DLA_DIE);
-	}
+static bool CheckAttribute(DwarfLookupResult result, const DwarfDie& die, const char* name)
+{
+	if (result == DwarfLookupResult::Success || result == DwarfLookupResult::Absent) return true;
+	if (result == DwarfLookupResult::Unsupported)
+		fprintf(stderr, "Unsupported %s at DIE 0x%llx\n", name, static_cast<unsigned long long>(die.offset));
+	return false;
 }
 
-void process_die_data(Dwarf_Debug dbg, Dwarf_Die die, DieInfo& info) {
-	Dwarf_Error err = nullptr;
-	dwarf_tag(die, &info.tag, &err);
-
-	Dwarf_Attribute attr;
-
-	// 1. 获取名称 (DW_AT_name)
-	if (dwarf_attr(die, DW_AT_name, &attr, &err) == DW_DLV_OK) {
-		char* name = nullptr;
-		if (dwarf_formstring(attr, &name, &err) == DW_DLV_OK) {
-			info.name = name;
-			dwarf_dealloc(dbg, name, DW_DLA_STRING);
+static bool CollectDie(DwarfReader& reader, const DwarfDie& die)
+{
+	DieInfo info;
+	info.tag = die.tag;
+	info.parent_offset = die.parent_offset;
+	const char* name;
+	DwarfLookupResult result = reader.ReadString(die, DW_AT_name, name);
+	if (!CheckAttribute(result, die, "name")) return false;
+	if (result == DwarfLookupResult::Success) info.name = name;
+	result = reader.ReadReference(die, DW_AT_type, info.type_offset);
+	if (!CheckAttribute(result, die, "type reference")) return false;
+	info.has_type = result == DwarfLookupResult::Success;
+	result = reader.ReadReference(die, DW_AT_specification, info.specification);
+	if (!CheckAttribute(result, die, "specification reference")) return false;
+	result = reader.ReadReference(die, DW_AT_abstract_origin, info.origin);
+	if (!CheckAttribute(result, die, "abstract-origin reference")) return false;
+	result = reader.ReadUnsigned(die, DW_AT_byte_size, info.byte_size);
+	if (!CheckAttribute(result, die, "byte size")) return false;
+	info.has_size = result == DwarfLookupResult::Success;
+	uint64 flag = 0;
+	result = reader.ReadUnsigned(die, DW_AT_declaration, flag);
+	if (!CheckAttribute(result, die, "declaration flag")) return false;
+	info.declaration = flag != 0;
+	if (die.tag == DW_TAG_member) {
+		result = reader.ReadMemberOffset(die, info.mem_offset);
+		if (result == DwarfLookupResult::Error) return false;
+		info.has_offset = result == DwarfLookupResult::Success;
+		if (result == DwarfLookupResult::Absent && die.parent_offset) {
+			auto parent = die_map.find(die.parent_offset);
+			if (parent != die_map.end() && parent->second.tag == DW_TAG_union_type)
+				info.has_offset = true; // Union members start at offset zero.
 		}
-		dwarf_dealloc(dbg, attr, DW_DLA_ATTR);
+		uint64 bits = 0;
+		result = reader.ReadUnsigned(die, DW_AT_bit_size, bits);
+		if (!CheckAttribute(result, die, "bit size")) return false;
+		info.bitfield = bits != 0;
 	}
-
-	// 2. 获取依赖类型 (DW_AT_type)
-	if (dwarf_attr(die, DW_AT_type, &attr, &err) == DW_DLV_OK) {
-		dwarf_global_formref(attr, &info.type_offset, &err);
-		dwarf_dealloc(dbg, attr, DW_DLA_ATTR);
+	if (die.tag == DW_TAG_variable) {
+		result = reader.ReadStaticAddress(die, info.addr);
+		if (result == DwarfLookupResult::Error) return false;
+		// Register/frame-relative and optimized locations have no fixed static address.
+		info.has_addr = result == DwarfLookupResult::Success;
 	}
-
-	// 3. 提取结构体成员的偏移量 (DW_AT_data_member_location)
-	if (info.tag == DW_TAG_member) {
-		if (dwarf_attr(die, DW_AT_data_member_location, &attr, &err) == DW_DLV_OK) {
-			// 在现代 DWARF4/5 中，成员偏移通常直接存为无符号整数
-			dwarf_formudata(attr, &info.mem_offset, &err); 
-			dwarf_dealloc(dbg, attr, DW_DLA_ATTR);
-		}
-	}
-
-    // 4. 获取结构体或类型的总字节数 (DW_AT_byte_size)
-    if (dwarf_attr(die, DW_AT_byte_size, &attr, &err) == DW_DLV_OK) {
-        dwarf_formudata(attr, &info.byte_size, &err);
-        dwarf_dealloc(dbg, attr, DW_DLA_ATTR);
-    }
-
-	// 5. 提取全局变量的内存地址 (DW_AT_location 中的 DW_OP_addr)
-	if (info.tag == DW_TAG_variable) {
-		if (dwarf_attr(die, DW_AT_location, &attr, &err) == DW_DLV_OK) {
-			Dwarf_Loc_Head_c loc_head = nullptr;
-			Dwarf_Unsigned loc_cnt = 0;
-			
-			// 1. 获取位置列表头
-			if (dwarf_get_loclist_c(attr, &loc_head, &loc_cnt, &err) == DW_DLV_OK) {
-				if (loc_cnt > 0) {
-					// libdwarf 20210528 uses the _d interface.
-					Dwarf_Small lle_value = 0;
-					Dwarf_Unsigned rawlowpc = 0, rawhipc = 0;
-					Dwarf_Bool debug_addr_unavailable = 0; 
-					Dwarf_Addr lowpc_cooked = 0, hipc_cooked = 0;
-					Dwarf_Unsigned locexpr_op_count = 0;
-					Dwarf_Locdesc_c locdesc = nullptr;
-					Dwarf_Small loclist_source = 0;
-					Dwarf_Unsigned expression_offset = 0;
-					Dwarf_Unsigned locdesc_offset = 0;
-					
-					if (dwarf_get_locdesc_entry_d(
-							loc_head, 0, // 仅取第一个条目
-							&lle_value, &rawlowpc, &rawhipc,
-							&debug_addr_unavailable, &lowpc_cooked, &hipc_cooked,
-							&locexpr_op_count,
-							&locdesc,
-							&loclist_source, &expression_offset, &locdesc_offset,
-							&err) == DW_DLV_OK) {
-						
-						if (locexpr_op_count > 0) {
-							Dwarf_Small op = 0;
-								Dwarf_Unsigned op1 = 0, op2 = 0, op3 = 0, offset = 0;
-								Dwarf_Unsigned raw1 = 0, raw2 = 0, raw3 = 0;
-							
-							// 3. 读取具体的操作码
-								if (dwarf_get_location_op_value_d(locdesc, 0, &op, &op1, &op2, &op3,
-										&raw1, &raw2, &raw3, &offset, &err) == DW_DLV_OK) {
-								if (op == DW_OP_addr) {
-									// 拿到全局变量的虚拟内存地址！
-									info.addr = op1; 
-									info.has_addr = true;
-								}
-							}
-						}
-					}
+	if (die.tag == DW_TAG_subrange_type) {
+		result = reader.ReadUnsigned(die, DW_AT_count, info.element_count);
+		if (!CheckAttribute(result, die, "array count")) return false;
+		info.has_count = result == DwarfLookupResult::Success;
+		if (!info.has_count) {
+			int64 lower = 0, upper;
+			result = reader.ReadSigned(die, DW_AT_lower_bound, lower);
+			if (!CheckAttribute(result, die, "array lower bound")) return false;
+			result = reader.ReadSigned(die, DW_AT_upper_bound, upper);
+			if (!CheckAttribute(result, die, "array upper bound")) return false;
+			if (result == DwarfLookupResult::Success) {
+				if (upper < lower) info.element_count = 0;
+				else {
+					uint64 difference = static_cast<uint64>(upper) - static_cast<uint64>(lower);
+					if (difference == UINT64_MAX) { fprintf(stderr, "Array count overflow\n"); return false; }
+					info.element_count = difference + 1;
 				}
-				// 4. 清理位置列表内存
-				dwarf_loc_head_c_dealloc(loc_head);
+				info.has_count = true;
 			}
-			dwarf_dealloc(dbg, attr, DW_DLA_ATTR);
 		}
 	}
-
-	// 5. 提取数组的子范围上界 (DW_AT_upper_bound) 或者个数 (DW_AT_count)
-	if (info.tag == DW_TAG_subrange_type) {
-		if (dwarf_attr(die, DW_AT_upper_bound, &attr, &err) == DW_DLV_OK) {
-			Dwarf_Unsigned bound_u = 0;
-            Dwarf_Signed bound_s = 0;
-			if (dwarf_formudata(attr, &bound_u, &err) == DW_DLV_OK) {
-				info.upper_bound = bound_u;
-			} else if (dwarf_formsdata(attr, &bound_s, &err) == DW_DLV_OK) {
-                info.upper_bound = bound_s;
-            }
-			dwarf_dealloc(dbg, attr, DW_DLA_ATTR);
-		} else if (dwarf_attr(die, DW_AT_count, &attr, &err) == DW_DLV_OK) {
-            Dwarf_Unsigned count_u = 0;
-            Dwarf_Signed count_s = 0;
-			if (dwarf_formudata(attr, &count_u, &err) == DW_DLV_OK) {
-				info.upper_bound = count_u - 1;
-			} else if (dwarf_formsdata(attr, &count_s, &err) == DW_DLV_OK) {
-                info.upper_bound = count_s - 1;
-            }
-			dwarf_dealloc(dbg, attr, DW_DLA_ATTR);
-        }
-	}
+	if (!die_map.emplace(die.offset, info).second) return false;
+	if (die.parent_offset) die_map.at(die.parent_offset).children.push_back(die.offset);
+	return true;
 }
 
-void process_type_die(Dwarf_Debug dbg, Dwarf_Die die) {
-	Dwarf_Half tag;
-	Dwarf_Error err = nullptr;
-
-	// 获取当前 DIE 的 Tag
-	if (dwarf_tag(die, &tag, &err) != DW_DLV_OK) return;
-
-	// 过滤：我们只关心类型相关的 Tag
-	if (tag != DW_TAG_base_type && 
-		tag != DW_TAG_structure_type && 
-		tag != DW_TAG_union_type &&    // <--- 确保放行联合体
-		tag != DW_TAG_pointer_type &&
-		tag != DW_TAG_typedef &&
-		tag != DW_TAG_const_type &&       // <--- 确保 const 不被扔掉
-		tag != DW_TAG_volatile_type &&    // <--- 确保 volatile 不被扔掉
-		tag != DW_TAG_variable &&
-		tag != DW_TAG_member &&
-		tag != DW_TAG_array_type &&    // <--- 确保放行数组类型
-		tag != DW_TAG_subrange_type) { // <--- 确保放行子范围类型
-		return; 
+static bool ResolveInherited(uint64 offset, unsigned depth = 0)
+{
+	auto found = die_map.find(offset);
+	if (found == die_map.end() || depth > 128) return false;
+	DieInfo& info = found->second;
+	if (info.resolution == 2) return true;
+	if (info.resolution == 1) return false;
+	info.resolution = 1;
+	const uint64 references[] = { info.specification, info.origin };
+	for (uint64 reference : references) {
+		if (!reference) continue;
+		if (!ResolveInherited(reference, depth + 1)) return false;
+		const DieInfo& source = die_map.at(reference);
+		if (info.name.empty()) info.name = source.name;
+		if (!info.has_type && source.has_type) { info.type_offset = source.type_offset; info.has_type = true; }
+		if (!info.has_size && source.has_size) { info.byte_size = source.byte_size; info.has_size = true; }
 	}
-
-	// --- 获取全局偏移量 (作为你内部哈希表的 Key) ---
-	Dwarf_Off die_offset;
-	dwarf_dieoffset(die, &die_offset, &err);
-
-	// --- 获取名字 (DW_AT_name) ---
-	Dwarf_Attribute attr;
-	if (dwarf_attr(die, DW_AT_name, &attr, &err) == DW_DLV_OK) {
-		char* name = nullptr;
-		if (dwarf_formstring(attr, &name, &err) == DW_DLV_OK) {
-			std::cout << "找到类型: " << name << " (Offset: " << die_offset << ")" << std::endl;
-			dwarf_dealloc(dbg, name, DW_DLA_STRING); // 释放名字字符串
-		}
-		dwarf_dealloc(dbg, attr, DW_DLA_ATTR);
-	}
-
-	// --- 获取依赖类型 (DW_AT_type，比如指针指向什么类型) ---
-	if (dwarf_attr(die, DW_AT_type, &attr, &err) == DW_DLV_OK) {
-		Dwarf_Off target_offset;
-		// dwarf_global_formref 会把局部偏移自动转为全局偏移，非常实用
-		if (dwarf_global_formref(attr, &target_offset, &err) == DW_DLV_OK) {
-			std::cout << "  依赖类型 Offset: " << target_offset << std::endl;
-		}
-		dwarf_dealloc(dbg, attr, DW_DLA_ATTR);
-	}
+	info.resolution = 2;
+	return true;
 }
 
-std::string get_type_name(Dwarf_Off type_offset) {
-	if (type_offset == 0 || die_map.find(type_offset) == die_map.end()) {
-		return "void"; 
+static bool LoadDwarf(DwarfReader& reader)
+{
+	DwarfUnit unit;
+	DwarfReadResult result;
+	while ((result = reader.NextUnit(unit)) == DwarfReadResult::Success) {
+		DwarfDie die;
+		DwarfReadResult entry;
+		while ((entry = reader.NextDie(die)) == DwarfReadResult::Success)
+			if (!CollectDie(reader, die)) return false;
+		if (entry == DwarfReadResult::Error) return false;
 	}
+	if (result == DwarfReadResult::Error) return false;
+	for (auto& item : die_map) {
+		if (!ResolveInherited(item.first)) {
+			fprintf(stderr, "Invalid or cyclic inherited DIE reference at 0x%llx\n",
+				static_cast<unsigned long long>(item.first));
+			return false;
+		}
+		if (item.second.has_type && die_map.find(item.second.type_offset) == die_map.end()) {
+			fprintf(stderr, "Unresolved type reference at DIE 0x%llx\n",
+				static_cast<unsigned long long>(item.first));
+			return false;
+		}
+	}
+	return true;
+}
+
+std::string get_type_name(uint64 type_offset, unsigned depth = 0) {
+	if (depth > 128) { type_error = "Cyclic or excessively nested type"; return "<invalid>"; }
+	if (type_offset == 0) return "void";
+	if (die_map.find(type_offset) == die_map.end()) { type_error = "Unresolved type reference"; return "<invalid>"; }
 
 	DieInfo& tInfo = die_map[type_offset];
 
 	if (tInfo.tag == DW_TAG_pointer_type) {
-		return get_type_name(tInfo.type_offset) + "*";
+		return get_type_name(tInfo.type_offset, depth + 1) + "*";
 	} else if (tInfo.tag == DW_TAG_const_type) {
-		return "const " + get_type_name(tInfo.type_offset);
+		return "const " + get_type_name(tInfo.type_offset, depth + 1);
 	} else if (tInfo.tag == DW_TAG_volatile_type) {  // <--- 新增这一段
-		return "volatile " + get_type_name(tInfo.type_offset);
+		return "volatile " + get_type_name(tInfo.type_offset, depth + 1);
+	} else if (tInfo.tag == DW_TAG_restrict_type) {
+		return "restrict " + get_type_name(tInfo.type_offset, depth + 1);
+	} else if (tInfo.tag == DW_TAG_reference_type || tInfo.tag == DW_TAG_rvalue_reference_type) {
+		return get_type_name(tInfo.type_offset, depth + 1) + (tInfo.tag == DW_TAG_reference_type ? "&" : "&&");
 	} else if (tInfo.tag == DW_TAG_typedef) {
 		return tInfo.name; 
 	} 
 	// --- 新增：处理数组类型 ---
 	else if (tInfo.tag == DW_TAG_array_type) {
 		// 1. 获取它的基础元素类型 (例如 T)
-		std::string base_name = get_type_name(tInfo.type_offset);
+		std::string base_name = get_type_name(tInfo.type_offset, depth + 1);
 		std::string array_suffix = "";
 		
 		// 2. 遍历它的子节点，寻找 DW_TAG_subrange_type
-		for (Dwarf_Off child_off : tInfo.children) {
+		for (uint64 child_off : tInfo.children) {
 			DieInfo& childInfo = die_map[child_off];
 			if (childInfo.tag == DW_TAG_subrange_type) {
-				if (childInfo.upper_bound != -1) {
+				if (childInfo.has_count) {
 					// 数组大小 = 上界 + 1 (例如上界127，大小就是128)
-					array_suffix += "[" + std::to_string(childInfo.upper_bound + 1) + "]";
+					array_suffix += "[" + std::to_string(childInfo.element_count) + "]";
 				} else {
 					array_suffix += "[]";
 				}
@@ -267,12 +354,12 @@ std::string get_type_name(Dwarf_Off type_offset) {
 		if (tInfo.name.empty()) {
 			std::string inline_def = (tInfo.tag == DW_TAG_union_type) ? "union { " : "struct { ";
 			// 遍历匿名结构体内部的成员
-			for (Dwarf_Off child_off : tInfo.children) {
+			for (uint64 child_off : tInfo.children) {
 				DieInfo& memInfo = die_map[child_off];
 				if (memInfo.tag == DW_TAG_member) {
 					// 如果内部成员也没有名字，给个占位符
 					std::string mem_name = memInfo.name.empty() ? "(anon)" : memInfo.name;
-					inline_def += get_type_name(memInfo.type_offset) + " " + mem_name + "; ";
+					inline_def += get_type_name(memInfo.type_offset, depth + 1) + " " + mem_name + "; ";
 				}
 			}
 			inline_def += "}";
@@ -284,10 +371,12 @@ std::string get_type_name(Dwarf_Off type_offset) {
 }
 
 // 辅助函数：穿透 typedef 和 const，找到最底层的真实类型 DIE 偏移量
-Dwarf_Off get_real_type(Dwarf_Off type_offset) {
+uint64 get_real_type(uint64 type_offset) {
+	unsigned depth = 0;
 	while (type_offset != 0 && die_map.find(type_offset) != die_map.end()) {
-		Dwarf_Half tag = die_map[type_offset].tag;
-		if (tag == DW_TAG_typedef || tag == DW_TAG_const_type || tag == DW_TAG_volatile_type) {
+		if (++depth > 128) { type_error = "Cyclic or excessively nested type aliases"; return 0; }
+		uint64 tag = die_map[type_offset].tag;
+		if (tag == DW_TAG_typedef || tag == DW_TAG_const_type || tag == DW_TAG_volatile_type || tag == DW_TAG_restrict_type) {
 			type_offset = die_map[type_offset].type_offset; // 继续往下找
 		} else {
 			break; // 找到实打实的 struct/union/base_type 了
@@ -297,16 +386,22 @@ Dwarf_Off get_real_type(Dwarf_Off type_offset) {
 }
 
 // 递归展开结构体成员的引擎
-void print_struct_members_recursively(std::ostream& out, Dwarf_Off struct_type_offset, Dwarf_Unsigned base_offset, const std::string& parent_prefix) {
+void print_struct_members_recursively(OstreamTrait& out, uint64 struct_type_offset, uint64 base_offset, const std::string& parent_prefix, unsigned depth = 0) {
+	if (depth > 128) { type_error = "Cyclic or excessively nested members"; return; }
 	if (die_map.find(struct_type_offset) == die_map.end()) return;
 	DieInfo& info = die_map[struct_type_offset];
 
-	for (Dwarf_Off child_off : info.children) {
+	for (uint64 child_off : info.children) {
 		DieInfo& memberInfo = die_map[child_off];
-		if (memberInfo.tag == DW_TAG_member) {
+		if (memberInfo.tag == DW_TAG_member && !memberInfo.declaration) {
+			if (memberInfo.bitfield || !memberInfo.has_offset || !memberInfo.has_type) {
+				type_error = "Cannot represent bit-field or unknown member layout in the current text format";
+				return;
+			}
+			if (memberInfo.mem_offset > UINT64_MAX - base_offset) { type_error = "Member offset overflow"; return; }
 			
 			// 1. 计算绝对偏移量 = 父基址 + 当前相对偏移
-			Dwarf_Unsigned abs_offset = base_offset + memberInfo.mem_offset;
+			uint64 abs_offset = base_offset + memberInfo.mem_offset;
 
 			// 2. 拼接名称链
 			std::string print_name;       // 当前行要显示的名字
@@ -322,127 +417,90 @@ void print_struct_members_recursively(std::ostream& out, Dwarf_Off struct_type_o
 			}
 
 			// 3. 打印当前成员节点本身
-			out << '\t' << abs_offset << '\t' << print_name << "\t'"
-				<< get_type_name(memberInfo.type_offset) << "'\n";
+			std::string type_name = get_type_name(memberInfo.type_offset);
+			if (type_error) return;
+			out.OutFormat("\t%llu\t%s\t'%s'\n", static_cast<unsigned long long>(abs_offset),
+				print_name.c_str(), type_name.c_str());
 			// std::cout << "    " << std::left << std::setw(6) << abs_offset
 			// 			<< std::setw(15) << print_name
 			// 			<< get_type_name(memberInfo.type_offset) << "\n";
 
 			// 4. 判断该成员是否是复合类型，如果是，继续递归展开！
-			Dwarf_Off real_type_offset = get_real_type(memberInfo.type_offset);
+			uint64 real_type_offset = get_real_type(memberInfo.type_offset);
 			if (real_type_offset != 0 && die_map.find(real_type_offset) != die_map.end()) {
-				Dwarf_Half type_tag = die_map[real_type_offset].tag;
+				uint64 type_tag = die_map[real_type_offset].tag;
 				
 				// ⚠️ 极度危险警告：只展开值类型的 struct/union，绝不能展开 pointer 指针类型，否则 T* 指向 T 会无限死循环！
 				if (type_tag == DW_TAG_structure_type || type_tag == DW_TAG_union_type) {
-					print_struct_members_recursively(out, real_type_offset, abs_offset, next_prefix);
+					print_struct_members_recursively(out, real_type_offset, abs_offset, next_prefix, depth + 1);
+					if (type_error) return;
 				}
 			}
 		}
 	}
 }
 
-int main(int argc, char* argv[]) {
-	if (argc < 2) {
-		std::cerr << "请提供 DWARF 文件路径作为参数" << std::endl;
-		std::cerr << "dbg-viewtype <dwarf-file> (type-outfile) (var-outfile)" << std::endl;
-		return 1;
-	}
-	int fd = open(argv[1], O_RDONLY);
-	if (fd < 0) {
-		std::cerr << "打开文件失败，请检查路径" << std::endl;
-		return 1;
-	}
-	Dwarf_Debug dbg = nullptr;
-	Dwarf_Error err = nullptr;
-
-	// 初始化 libdwarf，成功返回 DW_DLV_OK
-	if (dwarf_init_b(fd, 0, DW_GROUPNUMBER_ANY, nullptr, nullptr, &dbg, &err) != DW_DLV_OK) {
-		std::cerr << "初始化 DWARF 失败" << std::endl;
-		close(fd);
-		return 1;
-	}
-	std::cout << "DWARF 初始化成功，开始解析喵..." << std::endl;
-
-	// 遍历编译单元 (CU) 的循环引擎
-	Dwarf_Unsigned cu_header_length = 0;
-	Dwarf_Half version_stamp = 0;
-	Dwarf_Off abbrev_offset = 0;
-	Dwarf_Half address_size = 0;
-	Dwarf_Half length_size = 0;
-	Dwarf_Half extension_size = 0;
-	Dwarf_Sig8 type_signature;
-	Dwarf_Unsigned typeoffset = 0;
-	Dwarf_Half header_cu_type = 0;
-
-	// 循环游走于各个 CU 之间
-	while (dwarf_next_cu_header_d(dbg, true, &cu_header_length, &version_stamp, 
-									&abbrev_offset, &address_size, &length_size, 
-									&extension_size, &type_signature, &typeoffset, 
-									nullptr, &header_cu_type, &err) == DW_DLV_OK) {
-		
-		Dwarf_Die no_die = nullptr;
-		Dwarf_Die cu_die = nullptr;
-		
-		// 获取当前 CU 的第一个 DIE (根节点)
-		if (dwarf_siblingof_b(dbg, no_die, true, &cu_die, &err) == DW_DLV_OK) {
-			// 启动深度优先遍历！
-			traverse_die(dbg, cu_die, 0); 
-			
-			// 释放 CU 根节点内存
-			dwarf_dealloc(dbg, cu_die, DW_DLA_DIE);
+static bool WriteTypes(OstreamTrait& output)
+{
+	for (const auto& item : die_map) {
+		const DieInfo& info = item.second;
+		if (info.tag != DW_TAG_structure_type || info.name.empty() || info.declaration) continue;
+		if (!info.has_size) {
+			fprintf(stderr, "Missing size for structure %s\n", info.name.c_str());
+			return false;
 		}
+		output.OutFormat("%s\t%llu\n", info.name.c_str(), static_cast<unsigned long long>(info.byte_size));
+		print_struct_members_recursively(output, item.first, 0, "");
+		if (type_error) { fprintf(stderr, "%s\n", type_error); return false; }
 	}
+	return true;
+}
 
-	std::cout << "解析完成喵~" << std::endl;
+static bool WriteVariables(OstreamTrait& output)
+{
+	for (const auto& item : die_map) {
+		const DieInfo& info = item.second;
+		if (info.tag != DW_TAG_variable || !info.has_addr || info.declaration) continue;
+		if (!info.has_type) { fprintf(stderr, "Missing type for variable %s\n", info.name.c_str()); return false; }
+		std::string name = get_type_name(info.type_offset);
+		if (type_error) { fprintf(stderr, "%s\n", type_error); return false; }
+		output.OutFormat("%s\t%llu\t'%s'\n", info.name.c_str(),
+			static_cast<unsigned long long>(info.addr), name.c_str());
+	}
+	return true;
+}
 
-	// "<类型>\n";
-	// "    <偏移>  <名称>  <类型>\n";
-	// "\n======= 类型 =======" << std::endl;
-
-
-	std::ostream* pout = &std::cout;
-	std::ofstream type_file;
+int main(int argc, char* argv[])
+{
+	if (argc < 2 || argc > 4) {
+		fprintf(stderr, "Usage: dbg-viewtype <dwarf-file> [type-outfile] [var-outfile]\n");
+		return 1;
+	}
+	DebugSectionInput input(argv[1]);
+	if (!input.Initialize()) { fprintf(stderr, "%s\n", input.getError()); return 1; }
+	DwarfReader reader;
+	DwarfReadConfiguration configuration;
+	configuration.little_endian = input.getLittleEndian();
+	if (!reader.Initialize(input, configuration) || !LoadDwarf(reader)) {
+		const DwarfReadDiagnostic& diagnostic = reader.getDiagnostic();
+		if (diagnostic.code != DwarfReadError::None)
+			fprintf(stderr, "DWARF section %u at 0x%llx: %s\n",
+				static_cast<unsigned>(diagnostic.section),
+				static_cast<unsigned long long>(diagnostic.offset), diagnostic.message);
+		else fprintf(stderr, "Cannot extract DWARF type information\n");
+		return 1;
+	}
 	if (argc > 2) {
-		type_file.open(argv[2], std::ios::out | std::ios::trunc);
-		if (!type_file) {
-			std::cerr << "无法创建类型输出文件: " << argv[2] << std::endl;
-			dwarf_finish(dbg, &err);
-			close(fd);
-			return 1;
-		}
-		pout = &type_file;
+		HostFile output(argv[2], FileOpenType::Write);
+		if (!output) { fprintf(stderr, "Cannot create type output: %s\n", argv[2]); return 1; }
+		if (!WriteTypes(output) || !output.Flush()) return 1;
 	}
-	for (auto const& [offset, info] : die_map) {
-		// 如果是结构体，并且有名字
-		if (info.tag == DW_TAG_structure_type && !info.name.empty()) {
-			*pout << info.name << '\t' << info.byte_size << '\n';
-			print_struct_members_recursively(*pout, offset, 0, "");
-		}
-	}
-	type_file.close();
-	pout = &std::cout;
-	std::ofstream variable_file;
+	else if (!WriteTypes(Console)) return 1;
 	if (argc > 3) {
-		variable_file.open(argv[3], std::ios::out | std::ios::trunc);
-		if (!variable_file) {
-			std::cerr << "无法创建变量输出文件: " << argv[3] << std::endl;
-			dwarf_finish(dbg, &err);
-			close(fd);
-			return 1;
-		}
-		pout = &variable_file;
-	} 
-	// "======= 全局变量 =======" << std::endl;
-	for (auto const& [offset, info] : die_map) {
-		// 如果是变量，并且我们成功提取到了它的物理地址
-		if (info.tag == DW_TAG_variable && info.has_addr) {
-			*pout << info.name << '\t' << info.addr << "\t'"
-				<< get_type_name(info.type_offset) << "'\n";
-		}
+		HostFile output(argv[3], FileOpenType::Write);
+		if (!output) { fprintf(stderr, "Cannot create variable output: %s\n", argv[3]); return 1; }
+		if (!WriteVariables(output) || !output.Flush()) return 1;
 	}
-
-	dwarf_finish(dbg, &err);
-	close(fd);
+	else if (!WriteVariables(Console)) return 1;
 	return 0;
 }
