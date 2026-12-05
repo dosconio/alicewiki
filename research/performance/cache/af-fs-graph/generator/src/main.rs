@@ -1,8 +1,8 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::env;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Write};
-use std::process::{Command, exit};
+use std::process::{exit, Command};
 
 #[derive(Debug)]
 struct Config {
@@ -13,11 +13,12 @@ struct Config {
     dbg_viewtype: String,
     disable_self_weight: bool,
     window: u64,
+    cross_object: bool,
 }
 
 fn print_usage_and_exit(prog_name: &str) -> ! {
     eprintln!(
-        "Usage: {} -i <trace.csv> -o <graph.dot> --binary <app> [--cache-line-size <size>] [--dbg-viewtype <path>] [--disable-self-weight] [--window <ns>]",
+        "Usage: {} -i <trace.csv> -o <graph.dot> --binary <app> [--cache-line-size <size>] [--dbg-viewtype <path>] [--disable-self-weight] [--window <ns>] [--cross-object]",
         prog_name
     );
     exit(1);
@@ -25,7 +26,10 @@ fn print_usage_and_exit(prog_name: &str) -> ! {
 
 fn parse_args() -> Config {
     let args: Vec<String> = env::args().collect();
-    let prog_name = args.get(0).cloned().unwrap_or_else(|| "generator".to_string());
+    let prog_name = args
+        .get(0)
+        .cloned()
+        .unwrap_or_else(|| "generator".to_string());
 
     let mut input = None;
     let mut output = None;
@@ -34,6 +38,7 @@ fn parse_args() -> Config {
     let mut dbg_viewtype = "dbg-viewtype".to_string();
     let mut disable_self_weight = false;
     let mut window = 0u64;
+    let mut cross_object = false;
 
     let mut i = 1;
     while i < args.len() {
@@ -79,6 +84,8 @@ fn parse_args() -> Config {
             }
         } else if arg == "--disable-self-weight" {
             disable_self_weight = true;
+        } else if arg == "--cross-object" {
+            cross_object = true;
         } else if arg == "--window" {
             if i + 1 < args.len() {
                 window = args[i + 1].parse().unwrap_or(u64::MAX);
@@ -118,6 +125,7 @@ fn parse_args() -> Config {
         dbg_viewtype,
         disable_self_weight,
         window,
+        cross_object,
     }
 }
 
@@ -134,6 +142,7 @@ struct Access {
     rw: Rw,
     size: u64,
     core_id: u32,
+    thread_id: u64,
 }
 
 impl Access {
@@ -184,13 +193,56 @@ impl Access {
             }
         };
 
+        let thread_id = match parts[5].parse::<u64>() {
+            Ok(t) => t,
+            Err(_) => {
+                eprintln!("Warning: invalid thread_id, skipping: {}", line);
+                return None;
+            }
+        };
+
         Some(Access {
             time,
             addr,
             rw,
             size,
             core_id,
+            thread_id,
         })
+    }
+}
+
+fn classify_pair(prev: &Access, curr: &Access, cache_line_size: u64) -> (u8, bool) {
+    let prev_end = prev.addr.saturating_add(prev.size);
+    let curr_end = curr.addr.saturating_add(curr.size);
+    let same_line = prev.size > 0
+        && curr.size > 0
+        && prev.addr / cache_line_size <= curr_end.saturating_sub(1) / cache_line_size
+        && curr.addr / cache_line_size <= prev_end.saturating_sub(1) / cache_line_size;
+    let overlaps = prev.addr < curr_end && curr.addr < prev_end;
+    let cross_worker = prev.core_id != curr.core_id && prev.thread_id != curr.thread_id;
+    let involves_write = prev.rw == Rw::Write || curr.rw == Rw::Write;
+    let bucket = if cross_worker && involves_write {
+        if same_line {
+            1
+        } else {
+            2
+        }
+    } else if cross_worker {
+        3
+    } else {
+        4
+    };
+    (bucket, overlaps)
+}
+
+fn sharing_provenance(bucket: u8, overlaps: bool) -> (u64, u64) {
+    if bucket != 1 {
+        (0, 0)
+    } else if overlaps {
+        (1, 0)
+    } else {
+        (0, 1)
     }
 }
 
@@ -202,6 +254,9 @@ struct NodeInfo {
     struct_name: Option<String>,
     dims: Vec<u64>,
     elem_size: u64,
+    byte_size: u64,
+    base_address: u64,
+    member: Option<StructMember>,
 }
 
 #[derive(Debug, Default)]
@@ -210,11 +265,39 @@ struct EdgeStat {
     count2: u64,
     count3: u64,
     count4: u64,
+    same1: u64,
+    same2: u64,
+    same3: u64,
+    same4: u64,
+    true_alpha: u64,
+    false_alpha: u64,
     addr1: u64,
     addr2: u64,
 }
 
-#[derive(Debug, Clone)]
+// Two accesses carry the same index list when every bracketed index matches,
+// ignoring the variable name and the member path.  It is the only signal that a
+// cross-struct pair belongs to the same element index.
+fn same_index(left: &str, right: &str) -> bool {
+    fn indices(label: &str) -> impl Iterator<Item = u8> + '_ {
+        let mut inside = false;
+        label.bytes().filter_map(move |byte| match byte {
+            b'[' => {
+                inside = true;
+                Some(byte)
+            }
+            b']' => {
+                inside = false;
+                Some(byte)
+            }
+            _ if inside => Some(byte),
+            _ => None,
+        })
+    }
+    indices(left).eq(indices(right))
+}
+
+#[derive(Debug, Clone, Hash, PartialEq, Eq)]
 struct StructMember {
     offset: u64,
     name: String,
@@ -231,7 +314,6 @@ struct StructType {
 #[derive(Debug, Clone)]
 struct GlobalVar {
     name: String,
-    addr: u64,
     typ: String,
 }
 
@@ -249,7 +331,8 @@ fn parse_types(path: &str) -> HashMap<String, StructType> {
                         let offset: u64 = parts[0].parse().unwrap_or(0);
                         let name = parts[1].to_string();
                         let typ = parts[2].trim_matches('\'').to_string();
-                        st.members.insert(offset, StructMember { offset, name, typ });
+                        st.members
+                            .insert(offset, StructMember { offset, name, typ });
                     }
                 }
             } else {
@@ -286,232 +369,146 @@ fn parse_vars(path: &str) -> BTreeMap<u64, GlobalVar> {
                 let name = parts[0].to_string();
                 let addr: u64 = parts[1].parse().unwrap_or(0);
                 let typ = parts[2].trim_matches('\'').to_string();
-                map.insert(addr, GlobalVar { name, addr, typ });
+                map.insert(addr, GlobalVar { name, typ });
             }
         }
     }
     map
 }
 
+#[path = "../../type_layout.rs"]
+mod type_layout;
+
 fn guess_base_size(type_str: &str) -> Option<u64> {
-    let t = type_str.replace("volatile", "").replace("const", "").replace(" ", "");
-    match t.as_str() {
-        "char" | "signedchar" | "unsignedchar" | "int8_t" | "uint8_t" => Some(1),
-        "short" | "unsignedshort" | "int16_t" | "uint16_t" => Some(2),
-        "int" | "unsignedint" | "int32_t" | "uint32_t" | "float" => Some(4),
-        "long" | "unsignedlong" | "longlong" | "unsignedlonglong" | "longint" | "unsignedlongint" | "int64_t" | "uint64_t" | "double" => Some(8),
-        _ if t.ends_with('*') => Some(8),
-        _ => None,
+    type_layout::type_layout(type_str).map(|layout| layout.0)
+}
+
+// Array bounds and element sizes come from types, never the gap to the next
+// member: that gap may contain alignment padding.
+fn type_shape(name: &str) -> Option<(String, Vec<u64>)> {
+    let mut base = name.trim();
+    let mut dims = Vec::new();
+    while base.ends_with(']') {
+        let start = base.rfind('[')?;
+        let bound = base[start + 1..base.len() - 1].trim().parse().ok()?;
+        if bound == 0 {
+            return None;
+        }
+        dims.push(bound);
+        base = base[..start].trim();
     }
+    dims.reverse();
+    let base = base
+        .split_whitespace()
+        .filter(|s| !matches!(*s, "const" | "volatile" | "restrict" | "_Atomic"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    Some((base, dims))
+}
+
+fn known_size(name: &str, types: &HashMap<String, StructType>) -> Option<u64> {
+    let (base, dims) = type_shape(name)?;
+    let size = guess_base_size(&base).or_else(|| types.get(&base).map(|s| s.size))?;
+    dims.iter()
+        .try_fold(size, |size, bound| size.checked_mul(*bound))
+        .filter(|s| *s > 0)
+}
+
+fn append_indices(label: &mut String, mut index: u64, dims: &[u64]) {
+    let mut indices = Vec::new();
+    for bound in dims.iter().rev() {
+        indices.push(index % bound);
+        index /= bound;
+    }
+    for i in indices.iter().rev() {
+        label.push_str(&format!("[{}]", i));
+    }
+}
+
+// A node represents one typed leaf access. Bulk operations spanning leaves,
+// accesses into implicit padding, and unknown objects are explicitly skipped;
+// they must not be folded into a neighbouring member or a wrapped array index.
+fn resolve_leaf(
+    typ: &str,
+    delta: u64,
+    size: u64,
+    types: &HashMap<String, StructType>,
+    label: &mut String,
+    member: &mut Option<StructMember>,
+    depth: usize,
+) -> Option<String> {
+    if depth > 32 || delta.checked_add(size)? > known_size(typ, types)? {
+        return None;
+    }
+    let (base, dims) = type_shape(typ)?;
+    if !dims.is_empty() {
+        let element_size = known_size(&base, types)?;
+        let within = delta % element_size;
+        if within.checked_add(size)? > element_size {
+            return None;
+        }
+        append_indices(label, delta / element_size, &dims);
+        return resolve_leaf(&base, within, size, types, label, member, depth + 1);
+    }
+    if let Some(st) = types.get(&base) {
+        let (_, field) = st.members.range(..=delta).next_back()?;
+        let within = delta.checked_sub(field.offset)?;
+        if within.checked_add(size)? > known_size(&field.typ, types)? {
+            return None;
+        }
+        if member.is_none() {
+            *member = Some(field.clone());
+        }
+        label.push_str(&format!(".{}", field.name));
+        return resolve_leaf(&field.typ, within, size, types, label, member, depth + 1);
+    }
+    if delta != 0 || size != known_size(&base, types)? {
+        label.push_str(&format!("+{}:{}", delta, size));
+    }
+    Some(base)
 }
 
 fn resolve_access(
     addr: u64,
+    size: u64,
     vars: &BTreeMap<u64, GlobalVar>,
     types: &HashMap<String, StructType>,
 ) -> Option<NodeInfo> {
-    if let Some((&var_addr, var)) = vars.range(..=addr).next_back() {
-        if addr - var_addr < 1024 * 1024 * 10 { // 10MB sanity check
-            let delta = addr - var_addr;
-            let mut label = var.name.clone();
-            let mut typ = var.typ.clone();
-            let mut final_offset = delta;
-            let mut resolved_struct_name = None;
-            let mut resolved_field_name = None;
-            let mut declared_dims: Vec<u64> = Vec::new();
-            let mut declared_elem: u64 = 0;
-
-            if let Some(st) = types.get(&var.typ) {
-                if let Some((&m_offset, m)) = st.members.range(..=delta).next_back() {
-                    let mut member_delta = delta - m_offset;
-                    label = format!("{}.{}", label, m.name);
-                    typ = m.typ.clone();
-                    final_offset = member_delta;
-                    resolved_struct_name = Some(st.name.clone());
-                    let mut fname = m.name.clone();
-                    if member_delta > 0 { fname = format!("{}+{}", fname, member_delta); }
-                    resolved_field_name = Some(fname);
-
-                    // Parse all array bounds: e.g. "int[10][20]" -> bounds = [10, 20]
-                    let mut bounds = Vec::new();
-                    let mut current_str = typ.as_str();
-                    while current_str.ends_with(']') {
-                        if let Some(start) = current_str.rfind('[') {
-                            let bound_str = &current_str[start + 1..current_str.len() - 1];
-                            if let Ok(b) = bound_str.parse::<u64>() {
-                                bounds.push(b);
-                                current_str = &current_str[..start];
-                            } else if bound_str.is_empty() {
-                                bounds.push(0);
-                                current_str = &current_str[..start];
-                            } else {
-                                break;
-                            }
-                        } else {
-                            break;
-                        }
-                    }
-                    bounds.reverse();
-
-                    if !bounds.is_empty() {
-                        let total_elements: u64 = bounds.iter().map(|&x| std::cmp::max(x, 1)).product();
-                        
-                        let mut total_size = 0;
-                        if let Some((&next_offset, _)) = st.members.range(m_offset + 1..).next() {
-                            total_size = next_offset - m_offset;
-                        }
-
-                        let mut elem_size = 0;
-                        if total_size > 0 && total_elements > 0 {
-                            elem_size = total_size / total_elements;
-                        }
-                        if elem_size == 0 {
-                            if let Some(guess) = guess_base_size(current_str) {
-                                elem_size = guess;
-                            } else if let Some(struct_info) = types.get(current_str) {
-                                elem_size = struct_info.size;
-                            }
-                        }
-
-                        declared_dims = bounds.clone();
-                        declared_elem = elem_size;
-
-                        if elem_size > 0 {
-                            let mut linear_index = member_delta / elem_size;
-                            member_delta = member_delta % elem_size;
-
-                            let mut indices = Vec::new();
-                            for &bound in bounds.iter().rev() {
-                                let dim_bound = std::cmp::max(bound, 1);
-                                indices.push(linear_index % dim_bound);
-                                linear_index /= dim_bound;
-                            }
-                            indices.reverse();
-
-                            for idx in indices {
-                                label = format!("{}[{}]", label, idx);
-                            }
-                        } else {
-                            if member_delta == 0 {
-                                for _ in 0..bounds.len() {
-                                    label = format!("{}[0]", label);
-                                }
-                            } else {
-                                label = format!("{}[?]+{}", label, member_delta);
-                                member_delta = 0;
-                            }
-                        }
-                    }
-
-                    if member_delta > 0 {
-                        label = format!("{}+{}", label, member_delta);
-                    }
-                }
-            } else {
-                // Global variable is an array itself?
-                let mut bounds = Vec::new();
-                let mut current_str = typ.as_str();
-                while current_str.ends_with(']') {
-                    if let Some(start) = current_str.rfind('[') {
-                        let bound_str = &current_str[start + 1..current_str.len() - 1];
-                        if let Ok(b) = bound_str.parse::<u64>() {
-                            bounds.push(b);
-                            current_str = &current_str[..start];
-                        } else if bound_str.is_empty() {
-                            bounds.push(0);
-                            current_str = &current_str[..start];
-                        } else {
-                            break;
-                        }
-                    } else {
-                        break;
-                    }
-                }
-                bounds.reverse();
-
-                if !bounds.is_empty() {
-                    let total_elements: u64 = bounds.iter().map(|&x| std::cmp::max(x, 1)).product();
-                    let mut elem_size = 0;
-                    if let Some(guess) = guess_base_size(current_str) {
-                        elem_size = guess;
-                    } else if let Some(struct_info) = types.get(current_str) {
-                        elem_size = struct_info.size;
-                    }
-
-                    declared_dims = bounds.clone();
-                    declared_elem = elem_size;
-                    
-                    let mut var_delta = delta;
-                    if elem_size > 0 {
-                        let mut linear_index = var_delta / elem_size;
-                        var_delta = var_delta % elem_size;
-
-                        let mut indices = Vec::new();
-                        for &bound in bounds.iter().rev() {
-                            let dim_bound = std::cmp::max(bound, 1);
-                            indices.push(linear_index % dim_bound);
-                            linear_index /= dim_bound;
-                        }
-                        indices.reverse();
-
-                        for idx in indices {
-                            label = format!("{}[{}]", label, idx);
-                        }
-
-                        // Always try to resolve struct member even if var_delta is 0
-                        if let Some(st) = types.get(current_str) {
-                            if let Some((&m_offset, m)) = st.members.range(..=var_delta).next_back() {
-                                let member_delta = var_delta - m_offset;
-                                label = format!("{}.{}", label, m.name);
-                                typ = m.typ.clone();
-                                resolved_struct_name = Some(st.name.clone());
-                                
-                                if member_delta > 0 {
-                                    label = format!("{}+{}", label, member_delta);
-                                }
-                                var_delta = 0;
-                            }
-                        }
-                    } else {
-                        if var_delta == 0 {
-                            for _ in 0..bounds.len() {
-                                label = format!("{}[0]", label);
-                            }
-                        } else {
-                            label = format!("{}[?]+{}", label, var_delta);
-                            var_delta = 0;
-                        }
-                    }
-                    if var_delta > 0 {
-                        label = format!("{}+{}", label, var_delta);
-                    }
-                } else if delta > 0 {
-                    label = format!("{}+{}", label, delta);
-                }
-            }
-
-            if let (Some(s_name), Some(f_name)) = (resolved_struct_name.clone(), resolved_field_name) {
-                return Some(NodeInfo {
-                    label: format!("{}::{}", s_name, f_name),
-                    typ,
-                    offset: final_offset as i64,
-                    struct_name: Some(s_name),
-                    dims: declared_dims.clone(),
-                    elem_size: declared_elem,
-                });
-            } else {
-                return Some(NodeInfo {
-                    label,
-                    typ,
-                    offset: final_offset as i64,
-                    struct_name: resolved_struct_name, // Fix: Preserve struct_name even if it's an array instance
-                    dims: declared_dims.clone(),
-                    elem_size: declared_elem,
-                });
-            }
-        }
+    if size == 0 {
+        return None;
     }
-    None
+    addr.checked_add(size)?;
+    let (&var_addr, var) = vars.range(..=addr).next_back()?;
+    let delta = addr.checked_sub(var_addr)?;
+    if delta.checked_add(size)? > known_size(&var.typ, types)? {
+        return None;
+    }
+    let (base, dims) = type_shape(&var.typ)?;
+    let elem_size = known_size(&base, types)?;
+    let mut label = var.name.clone();
+    let within = if dims.is_empty() {
+        delta
+    } else {
+        let within = delta % elem_size;
+        if within.checked_add(size)? > elem_size {
+            return None;
+        }
+        append_indices(&mut label, delta / elem_size, &dims);
+        within
+    };
+    let mut member = None;
+    let typ = resolve_leaf(&base, within, size, types, &mut label, &mut member, 0)?;
+    Some(NodeInfo {
+        label,
+        typ,
+        offset: within as i64,
+        struct_name: types.get(&base).map(|st| st.name.clone()),
+        elem_size: if dims.is_empty() { 0 } else { elem_size },
+        dims,
+        byte_size: size,
+        base_address: var_addr,
+        member,
+    })
 }
 
 fn escape_dot_string(s: &str) -> String {
@@ -539,15 +536,21 @@ fn main() {
             println!("dbg-viewtype finished successfully.");
         }
         Ok(s) => {
-            eprintln!("Warning: dbg-viewtype exited with status {}", s);
+            eprintln!("Error: dbg-viewtype exited with status {}", s);
+            exit(1);
         }
         Err(e) => {
-            eprintln!("Warning: failed to execute dbg-viewtype: {}", e);
+            eprintln!("Error: failed to execute dbg-viewtype: {}", e);
+            exit(1);
         }
     }
 
     let types_map = parse_types(type_out);
     let vars_map = parse_vars(var_out);
+    if vars_map.is_empty() {
+        eprintln!("Error: DWARF contains no resolvable global variables");
+        exit(1);
+    }
 
     // Clean up the temporary files so they don't pollute the repository
     let _ = std::fs::remove_file(type_out);
@@ -565,6 +568,9 @@ fn main() {
     let mut window_hist: VecDeque<(Access, NodeInfo)> = VecDeque::new();
     let window_max: usize = if config.window == 0 { 1 } else { 4096 };
     let mut warn_limit = 0;
+    let mut parsed_accesses = 0u64;
+    let mut resolved_accesses = 0u64;
+    let mut node_threads: HashMap<String, BTreeSet<u64>> = HashMap::new();
 
     for line in reader.lines() {
         let line = match line {
@@ -577,10 +583,20 @@ fn main() {
         }
 
         if let Some(curr_acc) = Access::parse(line) {
-            if let Some(curr_info) = resolve_access(curr_acc.addr, &vars_map, &types_map) {
+            parsed_accesses += 1;
+            if let Some(curr_info) =
+                resolve_access(curr_acc.addr, curr_acc.size, &vars_map, &types_map)
+            {
+                resolved_accesses += 1;
                 node_map
                     .entry(curr_info.label.clone())
                     .or_insert_with(|| curr_info.clone());
+                if config.cross_object {
+                    node_threads
+                        .entry(curr_info.label.clone())
+                        .or_default()
+                        .insert(curr_acc.thread_id);
+                }
 
                 if config.window > 0 {
                     loop {
@@ -615,22 +631,41 @@ fn main() {
                     stat.addr1 = addr1;
                     stat.addr2 = addr2;
 
-                    let same_line = (prev_acc.addr / config.cache_line_size)
-                        == (curr_acc.addr / config.cache_line_size);
-
-                    if prev_acc.core_id != curr_acc.core_id {
-                        if prev_acc.rw == Rw::Write {
-                            if same_line {
-                                stat.count1 += 1;
-                            } else {
-                                stat.count2 += 1;
+                    let (bucket, overlaps) =
+                        classify_pair(prev_acc, &curr_acc, config.cache_line_size);
+                    let aligned_index = same_index(&prev_info.label, &curr_info.label);
+                    match bucket {
+                        1 => {
+                            stat.count1 += 1;
+                            if aligned_index {
+                                stat.same1 += 1;
                             }
-                        } else {
-                            stat.count3 += 1;
                         }
-                    } else {
-                        stat.count4 += 1;
+                        2 => {
+                            stat.count2 += 1;
+                            if aligned_index {
+                                stat.same2 += 1;
+                            }
+                        }
+                        3 => {
+                            stat.count3 += 1;
+                            if aligned_index {
+                                stat.same3 += 1;
+                            }
+                        }
+                        _ => {
+                            stat.count4 += 1;
+                            if aligned_index {
+                                stat.same4 += 1;
+                            }
+                        }
                     }
+                    // False sharing requires the same physical cache line.  A
+                    // different-address pair in bucket 2 is cross-line traffic,
+                    // not false sharing.
+                    let (true_alpha, false_alpha) = sharing_provenance(bucket, overlaps);
+                    stat.true_alpha += true_alpha;
+                    stat.false_alpha += false_alpha;
                 }
                 window_hist.push_back((curr_acc, curr_info));
                 while window_hist.len() > window_max {
@@ -638,7 +673,10 @@ fn main() {
                 }
             } else {
                 if warn_limit < 20 {
-                    eprintln!("Warning: could not resolve label for addr 0x{:x}", curr_acc.addr);
+                    eprintln!(
+                        "Warning: could not resolve label for addr 0x{:x}",
+                        curr_acc.addr
+                    );
                     warn_limit += 1;
                     if warn_limit == 20 {
                         eprintln!("Warning: could not resolve label for addr... (silencing further warnings)");
@@ -648,7 +686,16 @@ fn main() {
         }
     }
 
-
+    println!(
+        "[accesses] parsed={} resolved={} skipped={}",
+        parsed_accesses,
+        resolved_accesses,
+        parsed_accesses - resolved_accesses
+    );
+    if resolved_accesses == 0 {
+        eprintln!("Error: no accesses resolved within known object/member bounds");
+        exit(1);
+    }
 
     let mut groups: std::collections::HashSet<Option<String>> = std::collections::HashSet::new();
     for info in node_map.values() {
@@ -657,7 +704,7 @@ fn main() {
             groups.insert(Some(format!("{}.fields", sname)));
             added = true;
         }
-        if let Some(idx) = info.label.find('[') {
+        if let Some(idx) = info.label.find('[').filter(|_| !info.dims.is_empty()) {
             groups.insert(Some(info.label[..idx].to_string()));
             added = true;
         }
@@ -667,10 +714,24 @@ fn main() {
     }
 
     let out_path = std::path::Path::new(&config.output);
-    let parent = out_path.parent().unwrap_or_else(|| std::path::Path::new(""));
-    let stem = out_path.file_stem().unwrap_or_default().to_str().unwrap_or_default();
-    let ext = out_path.extension().unwrap_or_default().to_str().unwrap_or_default();
-    let ext_with_dot = if ext.is_empty() { String::new() } else { format!(".{}", ext) };
+    let parent = out_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""));
+    let stem = out_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_str()
+        .unwrap_or_default();
+    let ext = out_path
+        .extension()
+        .unwrap_or_default()
+        .to_str()
+        .unwrap_or_default();
+    let ext_with_dot = if ext.is_empty() {
+        String::new()
+    } else {
+        format!(".{}", ext)
+    };
 
     for group_opt in groups {
         let output_file_path = match &group_opt {
@@ -694,21 +755,29 @@ fn main() {
                     Some(ref g) => {
                         if g.ends_with(".fields") {
                             if let Some(sname) = &info.struct_name {
-                                if g == &format!("{}.fields", sname) { return true; }
+                                if g == &format!("{}.fields", sname) {
+                                    return true;
+                                }
                             }
                         } else {
-                            if let Some(idx) = l.find('[') {
-                                if g == &l[..idx] { return true; }
+                            if let Some(idx) = l.find('[').filter(|_| !info.dims.is_empty()) {
+                                if g == &l[..idx] {
+                                    return true;
+                                }
                             }
                         }
                         false
                     }
                 }
             };
-            let include_edge = belongs_to(info1, l1, &group_opt) || belongs_to(info2, l2, &group_opt);
+            // Analysis graphs are closed subgraphs.  Pulling an external endpoint
+            // into graph.dot made struct fields look like standalone globals and
+            // also injected cross-object scheduling noise into array decisions.
+            let include_edge =
+                belongs_to(info1, l1, &group_opt) && belongs_to(info2, l2, &group_opt);
 
             if include_edge {
-                group_edges.push(((l1.clone(), l2.clone()), stat.clone()));
+                group_edges.push(((l1.clone(), l2.clone()), stat));
                 group_nodes_set.insert(l1.clone());
                 group_nodes_set.insert(l2.clone());
             }
@@ -720,11 +789,15 @@ fn main() {
                 Some(ref g) => {
                     if g.ends_with(".fields") {
                         if let Some(sname) = &info.struct_name {
-                            if g == &format!("{}.fields", sname) { return true; }
+                            if g == &format!("{}.fields", sname) {
+                                return true;
+                            }
                         }
                     } else {
-                        if let Some(idx) = l.find('[') {
-                            if g == &l[..idx] { return true; }
+                        if let Some(idx) = l.find('[').filter(|_| !info.dims.is_empty()) {
+                            if g == &l[..idx] {
+                                return true;
+                            }
                         }
                     }
                     false
@@ -753,8 +826,8 @@ fn main() {
             if let Some(ref g) = group_opt {
                 if g.ends_with(".fields") {
                     if let Some(ref info_sname) = info.struct_name {
-                        if let Some(idx) = lbl.rfind('.') {
-                            return format!("{}::{}", info_sname, &lbl[idx + 1..]);
+                        if let Some(member) = &info.member {
+                            return format!("{}::{}", info_sname, member.name);
                         }
                     }
                 }
@@ -762,14 +835,53 @@ fn main() {
             lbl
         };
 
-        let mut abstract_nodes: std::collections::HashMap<String, NodeInfo> = std::collections::HashMap::new();
+        let mut abstract_nodes: std::collections::HashMap<String, NodeInfo> =
+            std::collections::HashMap::new();
+        let mut array_layouts: std::collections::HashSet<(u64, u64)> =
+            std::collections::HashSet::new();
         for lbl in group_nodes_set {
             if let Some(info) = node_map.get(&lbl) {
+                if info.elem_size > 0 {
+                    array_layouts.insert((info.base_address, info.elem_size));
+                }
                 let albl = abstract_label(lbl.clone(), info);
                 if !abstract_nodes.contains_key(&albl) {
                     let mut ainfo = info.clone();
                     ainfo.label = albl.clone();
+                    if group_opt.as_ref().is_some_and(|g| g.ends_with(".fields")) {
+                        if let Some(member) = &info.member {
+                            ainfo.typ = member.typ.clone();
+                            ainfo.offset = member.offset as i64;
+                            ainfo.byte_size = known_size(&member.typ, &types_map).unwrap_or(0);
+                            ainfo.base_address = 0;
+                            ainfo.dims.clear();
+                            ainfo.elem_size = 0;
+                        }
+                    }
                     abstract_nodes.insert(albl, ainfo);
+                }
+            }
+        }
+
+        // Dynamic tracing cannot discover cold fields.  Complete field graphs
+        // from DWARF so a recommended struct layout never drops unobserved data.
+        if let Some(group_name) = &group_opt {
+            if let Some(struct_name) = group_name.strip_suffix(".fields") {
+                if let Some(struct_type) = types_map.get(struct_name) {
+                    for member in struct_type.members.values() {
+                        let label = format!("{}::{}", struct_name, member.name);
+                        abstract_nodes.entry(label.clone()).or_insert(NodeInfo {
+                            label,
+                            typ: member.typ.clone(),
+                            offset: member.offset as i64,
+                            struct_name: Some(struct_name.to_string()),
+                            dims: Vec::new(),
+                            elem_size: 0,
+                            byte_size: known_size(&member.typ, &types_map).unwrap_or(0),
+                            base_address: 0,
+                            member: Some(member.clone()),
+                        });
+                    }
                 }
             }
         }
@@ -779,11 +891,21 @@ fn main() {
 
         for info in nodes {
             let mut attributes = format!(
-                "label=\"{}\", type=\"{}\", offset={}",
+                "label=\"{}\", type=\"{}\", offset={}, size={}, base_address={}",
                 escape_dot_string(&info.label),
                 escape_dot_string(&info.typ),
-                info.offset
+                info.offset,
+                info.byte_size,
+                info.base_address
             );
+            if let Some(member) = &info.member {
+                attributes.push_str(&format!(
+                    ", field=\".{}\", field_offset={}, field_size={}",
+                    escape_dot_string(&member.name),
+                    member.offset,
+                    known_size(&member.typ, &types_map).unwrap_or(0)
+                ));
+            }
             if !info.dims.is_empty() {
                 let declared: Vec<String> = info.dims.iter().map(|d| d.to_string()).collect();
                 attributes.push_str(&format!(", dims=\"{}\"", declared.join(",")));
@@ -791,33 +913,76 @@ fn main() {
             if info.elem_size > 0 {
                 attributes.push_str(&format!(", elem_size={}", info.elem_size));
             }
-            writeln!(out, "  \"{}\" [{}];", escape_dot_string(&info.label), attributes).unwrap();
+            if group_opt.as_ref().is_some_and(|g| g.ends_with(".fields")) {
+                if array_layouts.len() == 1 {
+                    if let Some((array_base, array_elem)) = array_layouts.iter().next() {
+                        attributes.push_str(&format!(
+                            ", array_base={}, array_elem_size={}",
+                            array_base, array_elem
+                        ));
+                    }
+                } else if array_layouts.is_empty() {
+                    // A singleton struct has no element stride; report its own
+                    // size so the geometry diagnosis still has a line width.
+                    if let Some(struct_type) = group_opt
+                        .as_ref()
+                        .and_then(|group| group.strip_suffix(".fields"))
+                        .and_then(|struct_name| types_map.get(struct_name))
+                    {
+                        attributes.push_str(&format!(
+                            ", struct_size={}, instances=1",
+                            struct_type.size
+                        ));
+                    }
+                }
+            }
+            writeln!(
+                out,
+                "  \"{}\" [{}];",
+                escape_dot_string(&info.label),
+                attributes
+            )
+            .unwrap();
         }
         writeln!(out, "").unwrap();
 
-        let mut aggregated_edges: std::collections::HashMap<(String, String), EdgeStat> = std::collections::HashMap::new();
+        let mut aggregated_edges: std::collections::HashMap<(String, String), EdgeStat> =
+            std::collections::HashMap::new();
         for ((l1, l2), stat) in group_edges {
             let info1 = node_map.get(&l1).unwrap();
             let info2 = node_map.get(&l2).unwrap();
             let al1 = abstract_label(l1.clone(), info1);
             let al2 = abstract_label(l2.clone(), info2);
-            
-            let (k1, k2, is_swapped) = if al1 <= al2 { (al1, al2, false) } else { (al2, al1, true) };
-            
+
+            let (k1, k2) = if al1 <= al2 { (al1, al2) } else { (al2, al1) };
+
             let e = aggregated_edges.entry((k1, k2)).or_insert(EdgeStat {
-                addr1: stat.addr1, addr2: stat.addr2,
-                count1: 0, count2: 0, count3: 0, count4: 0,
+                addr1: stat.addr1,
+                addr2: stat.addr2,
+                count1: 0,
+                count2: 0,
+                count3: 0,
+                count4: 0,
+                same1: 0,
+                same2: 0,
+                same3: 0,
+                same4: 0,
+                true_alpha: 0,
+                false_alpha: 0,
             });
-            
-            if is_swapped {
-                e.count1 += stat.count2;
-                e.count2 += stat.count1;
-            } else {
-                e.count1 += stat.count1;
-                e.count2 += stat.count2;
-            }
+
+            // count1/count2 describe cache-line geometry, not endpoint order.
+            // Canonicalising an undirected key must never exchange them.
+            e.count1 += stat.count1;
+            e.count2 += stat.count2;
             e.count3 += stat.count3;
             e.count4 += stat.count4;
+            e.same1 += stat.same1;
+            e.same2 += stat.same2;
+            e.same3 += stat.same3;
+            e.same4 += stat.same4;
+            e.true_alpha += stat.true_alpha;
+            e.false_alpha += stat.false_alpha;
         }
 
         let mut final_edges: Vec<_> = aggregated_edges.into_iter().collect();
@@ -830,8 +995,12 @@ fn main() {
 
             let alpha = stat.count1 + stat.count2;
             let beta = stat.count3 + stat.count4;
-            let same_line = (stat.addr1 / config.cache_line_size) == (stat.addr2 / config.cache_line_size);
-            let alpha_kind = if same_line { "①" } else { "②" };
+            let alpha_kind = match (stat.count1 > 0, stat.count2 > 0) {
+                (true, true) => "mixed",
+                (true, false) => "①",
+                (false, true) => "②",
+                (false, false) => "none",
+            };
 
             writeln!(
                 out,
@@ -847,10 +1016,376 @@ fn main() {
             writeln!(out, "    count2={},", stat.count2).unwrap();
             writeln!(out, "    count3={},", stat.count3).unwrap();
             writeln!(out, "    count4={},", stat.count4).unwrap();
+            writeln!(out, "    true_alpha={},", stat.true_alpha).unwrap();
+            writeln!(out, "    false_alpha={},", stat.false_alpha).unwrap();
             writeln!(out, "    alpha_kind=\"{}\"", alpha_kind).unwrap();
             writeln!(out, "  ];").unwrap();
         }
 
         writeln!(out, "}}").unwrap();
+    }
+
+    if config.cross_object {
+        write_cross_object_graph(
+            &config,
+            &node_map,
+            &edge_map,
+            &node_threads,
+            &types_map,
+        );
+    }
+}
+
+#[derive(Default)]
+struct CrossEdgeStat {
+    count1: u64,
+    count2: u64,
+    count3: u64,
+    count4: u64,
+    same1: u64,
+    same2: u64,
+    same3: u64,
+    same4: u64,
+    true_alpha: u64,
+    false_alpha: u64,
+}
+
+fn instance_count(info: &NodeInfo) -> u64 {
+    if info.dims.is_empty() {
+        1
+    } else {
+        info.dims.iter().copied().product::<u64>()
+    }
+}
+
+// A container candidate is a struct field.  Scalar globals are packed by
+// package_simple and never enter cross-container planning.
+fn cross_identity(info: &NodeInfo) -> Option<(String, String)> {
+    let (Some(struct_name), Some(member)) = (info.struct_name.as_ref(), info.member.as_ref())
+    else {
+        return None;
+    };
+    Some((
+        struct_name.clone(),
+        format!("{}::{}", struct_name, member.name),
+    ))
+}
+
+fn describe_member(info: &NodeInfo, types_map: &HashMap<String, StructType>) -> (String, u64, u64) {
+    match info.member.as_ref() {
+        Some(member) => (
+            member.typ.clone(),
+            member.offset,
+            known_size(&member.typ, types_map).unwrap_or(0),
+        ),
+        None => (info.typ.clone(), 0, info.byte_size),
+    }
+}
+
+fn thread_list(set: &BTreeSet<u64>) -> String {
+    set.iter()
+        .map(|tid| tid.to_string())
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn write_cross_object_graph(
+    config: &Config,
+    node_map: &HashMap<String, NodeInfo>,
+    edge_map: &HashMap<(String, String), EdgeStat>,
+    node_threads: &HashMap<String, BTreeSet<u64>>,
+    types_map: &HashMap<String, StructType>,
+) {
+    let mut edges: BTreeMap<(String, String), CrossEdgeStat> = BTreeMap::new();
+    let mut nodes: BTreeMap<String, (String, u64, u64)> = BTreeMap::new();
+    let mut layouts: BTreeMap<String, BTreeSet<(u64, u64)>> = BTreeMap::new();
+
+    for ((label1, label2), stat) in edge_map {
+        let (Some(info1), Some(info2)) = (node_map.get(label1), node_map.get(label2)) else {
+            continue;
+        };
+        let (Some((owner1, field1)), Some((owner2, field2))) = (
+            cross_identity(info1),
+            cross_identity(info2),
+        ) else {
+            continue;
+        };
+        // Instances of one abstract field are the concern of the geometry pass,
+        // not of cross-container planning.
+        if field1 == field2 {
+            continue;
+        }
+        if owner1 == owner2 {
+            // Keep an intra-owner pair only when its two endpoints are driven by
+            // different threads: that is the split signal.
+            let split_signal = match (node_threads.get(label1), node_threads.get(label2)) {
+                (Some(left), Some(right)) => left != right,
+                _ => false,
+            };
+            if !split_signal {
+                continue;
+            }
+        }
+        let key = if field1 <= field2 {
+            (field1.clone(), field2.clone())
+        } else {
+            (field2.clone(), field1.clone())
+        };
+        let entry = edges.entry(key).or_default();
+        entry.count1 += stat.count1;
+        entry.count2 += stat.count2;
+        entry.count3 += stat.count3;
+        entry.count4 += stat.count4;
+        entry.same1 += stat.same1;
+        entry.same2 += stat.same2;
+        entry.same3 += stat.same3;
+        entry.same4 += stat.same4;
+        entry.true_alpha += stat.true_alpha;
+        entry.false_alpha += stat.false_alpha;
+        nodes
+            .entry(field1)
+            .or_insert_with(|| describe_member(info1, types_map));
+        nodes
+            .entry(field2)
+            .or_insert_with(|| describe_member(info2, types_map));
+        layouts
+            .entry(owner1)
+            .or_default()
+            .insert((info1.elem_size, instance_count(info1)));
+        layouts
+            .entry(owner2)
+            .or_default()
+            .insert((info2.elem_size, instance_count(info2)));
+    }
+
+    if edges.is_empty() {
+        println!("[cross] no cross-object field pair observed; nothing written");
+        return;
+    }
+
+    let mut threads: BTreeMap<String, BTreeSet<u64>> = BTreeMap::new();
+    for (raw_label, observed) in node_threads {
+        let Some(info) = node_map.get(raw_label) else {
+            continue;
+        };
+        let Some((_, field)) = cross_identity(info) else {
+            continue;
+        };
+        if !nodes.contains_key(&field) {
+            continue;
+        }
+        threads
+            .entry(field)
+            .or_default()
+            .extend(observed.iter().copied());
+    }
+
+    let out_path = std::path::Path::new(&config.output);
+    let parent = out_path
+        .parent()
+        .unwrap_or_else(|| std::path::Path::new(""));
+    let stem = out_path
+        .file_stem()
+        .unwrap_or_default()
+        .to_str()
+        .unwrap_or_default();
+    let ext = out_path
+        .extension()
+        .unwrap_or_default()
+        .to_str()
+        .unwrap_or_default();
+    let ext_with_dot = if ext.is_empty() {
+        String::new()
+    } else {
+        format!(".{}", ext)
+    };
+    let mut output_file_path = parent.to_path_buf();
+    output_file_path.push(format!("{}.fields.cross{}", stem, ext_with_dot));
+
+    let mut out = match File::create(&output_file_path) {
+        Ok(file) => file,
+        Err(error) => {
+            eprintln!(
+                "Error creating cross-object graph '{}': {}",
+                output_file_path.display(),
+                error
+            );
+            return;
+        }
+    };
+
+    writeln!(out, "graph G {{").unwrap();
+    writeln!(out, "  node [shape=box];\n").unwrap();
+    for (label, (typ, offset, size)) in &nodes {
+        let owner = label.split("::").next().unwrap_or_default();
+        let (stride, instances, ambiguous) = match layouts.get(owner) {
+            Some(set) if set.len() == 1 => {
+                let (stride, instances) = *set.iter().next().unwrap();
+                (stride, instances, 0)
+            }
+            Some(_) => (0, 0, 1),
+            None => (0, 1, 0),
+        };
+        let observed_threads = threads.get(label).map(thread_list).unwrap_or_default();
+        let struct_size = types_map.get(owner).map(|st| st.size).unwrap_or(0);
+        writeln!(
+            out,
+            "  \"{}\" [label=\"{}\", owner=\"{}\", type=\"{}\", offset={}, size={}, element_stride={}, instances={}, struct_size={}, layout_ambiguous={}, threads=\"{}\"];",
+            escape_dot_string(label),
+            escape_dot_string(label),
+            escape_dot_string(owner),
+            escape_dot_string(typ),
+            offset,
+            size,
+            stride,
+            instances,
+            struct_size,
+            ambiguous,
+            observed_threads
+        )
+        .unwrap();
+    }
+    writeln!(out).unwrap();
+
+    for ((label1, label2), stat) in &edges {
+        let alpha = stat.count1 + stat.count2;
+        let beta = stat.count3 + stat.count4;
+        let alpha_kind = match (stat.count1 > 0, stat.count2 > 0) {
+            (true, true) => "mixed",
+            (true, false) => "1",
+            (false, true) => "2",
+            (false, false) => "none",
+        };
+        writeln!(
+            out,
+            "  \"{}\" -- \"{}\" [",
+            escape_dot_string(label1),
+            escape_dot_string(label2)
+        )
+        .unwrap();
+        writeln!(out, "    label=\"({},{})\",", alpha, beta).unwrap();
+        writeln!(out, "    alpha={},", alpha).unwrap();
+        writeln!(out, "    beta={},", beta).unwrap();
+        writeln!(out, "    count1={},", stat.count1).unwrap();
+        writeln!(out, "    count2={},", stat.count2).unwrap();
+        writeln!(out, "    count3={},", stat.count3).unwrap();
+        writeln!(out, "    count4={},", stat.count4).unwrap();
+        writeln!(out, "    count1_same={},", stat.same1).unwrap();
+        writeln!(out, "    count2_same={},", stat.same2).unwrap();
+        writeln!(out, "    count3_same={},", stat.same3).unwrap();
+        writeln!(out, "    count4_same={},", stat.same4).unwrap();
+        writeln!(out, "    true_alpha={},", stat.true_alpha).unwrap();
+        writeln!(out, "    false_alpha={},", stat.false_alpha).unwrap();
+        writeln!(out, "    alpha_kind=\"{}\"", alpha_kind).unwrap();
+        writeln!(out, "  ];").unwrap();
+    }
+    writeln!(out, "}}").unwrap();
+
+    println!(
+        "[cross] {}: {} fields, {} cross-object edges",
+        output_file_path.display(),
+        nodes.len(),
+        edges.len()
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn access(addr: u64, rw: Rw, core_id: u32, thread_id: u64) -> Access {
+        Access {
+            time: 0,
+            addr,
+            rw,
+            size: 8,
+            core_id,
+            thread_id,
+        }
+    }
+
+    #[test]
+    fn category_one_covers_cross_worker_write_on_same_line() {
+        let prev = access(0x100, Rw::Write, 0, 10);
+        let curr = access(0x108, Rw::Read, 1, 11);
+        assert_eq!(classify_pair(&prev, &curr, 64), (1, false));
+    }
+
+    #[test]
+    fn read_then_write_is_invalidation_not_read_only_affinity() {
+        let prev = access(0x100, Rw::Read, 0, 10);
+        let curr = access(0x108, Rw::Write, 1, 11);
+        assert_eq!(classify_pair(&prev, &curr, 64), (1, false));
+    }
+
+    #[test]
+    fn overlapping_address_is_true_sharing() {
+        let prev = access(0x100, Rw::Write, 0, 10);
+        let curr = access(0x104, Rw::Read, 1, 11);
+        assert_eq!(classify_pair(&prev, &curr, 64), (1, true));
+    }
+
+    #[test]
+    fn migration_of_one_thread_is_not_cross_worker_contention() {
+        let prev = access(0x100, Rw::Write, 0, 10);
+        let curr = access(0x108, Rw::Read, 1, 10);
+        assert_eq!(classify_pair(&prev, &curr, 64), (4, false));
+    }
+
+    #[test]
+    fn cross_line_pair_is_not_false_sharing() {
+        assert_eq!(sharing_provenance(2, false), (0, 0));
+        assert_eq!(sharing_provenance(1, false), (0, 1));
+        assert_eq!(sharing_provenance(1, true), (1, 0));
+    }
+
+    #[test]
+    fn spanning_access_shares_its_second_cacheline() {
+        let prev = access(0x13c, Rw::Read, 0, 10);
+        let curr = access(0x140, Rw::Write, 1, 11);
+        assert_eq!(classify_pair(&prev, &curr, 64), (1, true));
+    }
+
+    #[test]
+    fn array_struct_offset_is_relative_to_one_element() {
+        let mut vars = BTreeMap::new();
+        vars.insert(
+            0x1000,
+            GlobalVar {
+                name: "entities".to_string(),
+                typ: "Entity[2][2]".to_string(),
+            },
+        );
+        let mut members = BTreeMap::new();
+        members.insert(
+            0,
+            StructMember {
+                offset: 0,
+                name: "health".to_string(),
+                typ: "long".to_string(),
+            },
+        );
+        members.insert(
+            64,
+            StructMember {
+                offset: 64,
+                name: "mana".to_string(),
+                typ: "long".to_string(),
+            },
+        );
+        let mut types = HashMap::new();
+        types.insert(
+            "Entity".to_string(),
+            StructType {
+                name: "Entity".to_string(),
+                size: 320,
+                members,
+            },
+        );
+        let info = resolve_access(0x1000 + 320 + 64, 8, &vars, &types).unwrap();
+        assert_eq!(info.label, "entities[0][1].mana");
+        assert_eq!(info.offset, 64);
+        assert_eq!(info.dims, vec![2, 2]);
+        assert_eq!(info.elem_size, 320);
     }
 }
