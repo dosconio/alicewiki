@@ -80,7 +80,7 @@ def parse_array_geometry(dot_file):
     }
 
 
-def summarize_arrays(data_dir):
+def summarize_arrays(data_dir, detail=False):
     print("="*60)
     print("📊 多维数组优化建议 (Array Layout & Transpose)")
     print("="*60)
@@ -121,7 +121,10 @@ def summarize_arrays(data_dir):
         print(f"🔹 数组实体: {color_text(array_name, '92')}")
         for dim, w in weights.items():
             tag = "字段维" if kinds.get(dim) == "field" else "下标维"
-            print(f"   - {dim}[{tag}, 尺寸={sizes.get(dim, '?')}]: 平均权重 = {w}  (配对数 = {pairs.get(dim, 0)})")
+            description = f"   - {dim}[{tag}, 尺寸={sizes.get(dim, '?')}]"
+            if detail:
+                description += f": 平均权重 = {w}  (配对数 = {pairs.get(dim, 0)})"
+            print(description)
 
         decision_path = filepath.replace(".txt", ".decision.json")
         decision = None
@@ -129,7 +132,7 @@ def summarize_arrays(data_dir):
             try:
                 with open(decision_path, 'r', encoding='utf-8') as f:
                     decision = json.load(f)
-                if decision.get("schema_version") not in (1, 2):
+                if decision.get("schema_version") not in (1, 2, 3):
                     raise ValueError("unsupported schema_version")
             except (OSError, ValueError, json.JSONDecodeError) as e:
                 print(f"   ❌ 无法解析结构化判决 {os.path.basename(decision_path)}: {e}")
@@ -141,13 +144,14 @@ def summarize_arrays(data_dir):
             selected = decision.get("selected_dimension")
             current = decision.get("current_dimension")
             if action == "keep":
-                print(f"   💡 结构化判决: 维持现有布局；{selected} 已是当前最内层。")
+                print("   💡 结构化判决: 维持现有布局；已评价的候选未取得超过容差的改善。")
             elif action == "axis_permutation":
                 if "axis_order" in decision:
                     print("   💡 结构化判决: 执行轴置换，按下方完整轴顺序重排。")
                 else:
                     print(f"   💡 结构化判决: 执行轴置换，将 {selected} 移到最内层（当前最内层为 {current}）。")
-                print(f"      👉 这表示重排下标顺序，不等同于笼统的“转成 SOA”。")
+                if detail:
+                    print(f"      👉 这表示重排下标顺序，不等同于笼统的“转成 SOA”。")
             elif action == "instance_padding":
                 print("   💡 结构化判决: 对数组实例做 Cacheline padding。")
                 alignment = decision.get("alignment") or {}
@@ -169,8 +173,10 @@ def summarize_arrays(data_dir):
                 else:
                     print("      👉 保持字段组织，但让相邻实例从独立缓存行开始。")
             elif action == "partial_soa":
-                field = decision.get("selected_field") or "<unknown>"
-                print(f"   💡 结构化判决: partial SOA，将热点字段 {field} 拆成独立数组。")
+                fields = decision.get("selected_fields") or [decision.get("selected_field") or "<unknown>"]
+                print(f"   💡 结构化判决: partial SOA，将 {', '.join(fields)} 分别拆成独立字段流，其余保持 AoS。")
+            elif action == "full_soa":
+                print("   💡 结构化判决: 完整 SOA，所有成员分别形成独立字段流（包含未访问成员）。")
             elif action == "conflict_only":
                 print("   ⚠️ 诊断: 存在同行跨 worker 写（误共享），且该数组的冲突项主导（平均权重为负）。")
                 print("      成因是不同线程交错访问同一缓存行内的不同元素，不是轴顺序问题："
@@ -187,9 +193,21 @@ def summarize_arrays(data_dir):
             if "axis_order" in decision:
                 order = " → ".join(f"dim{d}" for d in decision["axis_order"])
                 print(f"      数组轴顺序（最外 → 最内）: {order}")
-                print(f"      AoS 实例步长: {decision['element_stride']} 字节")
-                if decision.get("field_stride") is not None:
+                if action != "full_soa":
+                    print(f"      AoS 实例步长: {decision['element_stride']} 字节")
+                if detail and decision.get("field_stride") is not None:
                     print(f"      拆出字段的数组步长: {decision['field_stride']} 字节")
+                layout = decision.get("physical_layout")
+                if layout:
+                    print(f"      布局总占用: {layout['bytes']} 字节")
+                    if detail:
+                        print(f"      实际基址: {layout['base']}")
+                    if detail and action in ("partial_soa", "full_soa"):
+                        split = set(layout["split_fields"])
+                        for placement in layout["fields"]:
+                            if placement["name"] in split:
+                                print(f"      字段流 {placement['name']}: 实例步长 {placement['stride']} 字节")
+                        print("      搜索方式: 单字段候选＋贪心加入成员＋完整 SoA；不保证所有字段子集的全局最优。")
                 if action == "instance_padding":
                     alignment = decision.get("alignment") or {}
                     element_stride = alignment.get("element_stride")
@@ -563,17 +581,22 @@ def summarize_globals(data_dir):
     print()
 
 if __name__ == "__main__":
+    import argparse
     import platform
     if platform.system() == "Windows":
         os.system("color") 
 
-    target_dir = sys.argv[1] if len(sys.argv) > 1 else "."
+    parser = argparse.ArgumentParser(description="显示布局优化建议")
+    parser.add_argument("directory", nargs="?", default=".")
+    parser.add_argument("--detail", action="store_true", help="显示维度诊断、字段流及搜索说明")
+    args = parser.parse_args()
+    target_dir = args.directory
     if not os.path.isdir(target_dir):
         print(f"错误: 目录 '{target_dir}' 不存在。")
         sys.exit(1)
         
     print(f"\n🚀 正在分析数据目录: {target_dir}\n")
-    summarize_arrays(target_dir)
+    summarize_arrays(target_dir, detail=args.detail)
     summarize_structs(target_dir)
     summarize_cross_struct(target_dir)
     summarize_globals(target_dir)

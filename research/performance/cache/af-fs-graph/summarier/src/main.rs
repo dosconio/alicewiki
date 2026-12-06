@@ -1,11 +1,15 @@
 use regex::Regex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fs::File;
 use std::io::{BufReader, Read, Write};
 use std::path::Path;
+#[path = "../../array_layout.rs"]
+mod array_layout;
 #[path = "../../type_layout.rs"]
 mod type_layout;
+use array_layout::{Field, Layout};
+use serde_json::json;
 
 #[derive(Debug, Clone)]
 struct ParsedNode {
@@ -66,6 +70,313 @@ struct EvaluatedCandidate {
     axis_order: Vec<usize>,
     element_stride: u64,
     field_stride: Option<u64>,
+    layout: Option<Layout>,
+}
+
+fn complete_fields(
+    path: &Path,
+    nodes: &HashMap<String, ParsedNode>,
+    stride: u64,
+) -> Result<(String, Vec<Field>), String> {
+    let directory = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let declaration = Regex::new(r#"(?m)^\s*"([^"]+)"\s*\[([^\n]*)\];"#).unwrap();
+    let declaration_start = Regex::new(r#"(?m)^\s*"[^"]+"\s*\["#).unwrap();
+    let attribute =
+        Regex::new(r#"(?:^|[,\s])([a-zA-Z_][a-zA-Z_0-9]*)=(?:"([^"]*)"|([0-9]+))"#).unwrap();
+    let base = nodes.values().next().ok_or("empty array")?.base_address;
+    let mut matches = Vec::new();
+    for entry in std::fs::read_dir(directory).map_err(|e| e.to_string())? {
+        let path = entry.map_err(|e| e.to_string())?.path();
+        let Some(name) = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .and_then(|s| s.strip_prefix("graph."))
+            .and_then(|s| s.strip_suffix(".fields.dot"))
+        else {
+            continue;
+        };
+        let text = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+        if !text.trim_start().starts_with("graph ")
+            || !text.trim_end().ends_with('}')
+            || declaration.captures_iter(&text).count()
+                != declaration_start.find_iter(&text).count()
+        {
+            continue;
+        }
+        let mut fields = BTreeMap::new();
+        let mut valid = true;
+        for declaration in declaration.captures_iter(&text) {
+            let Some(field_name) = declaration[1].strip_prefix(&format!("{name}::")) else {
+                valid = false;
+                break;
+            };
+            let mut attributes = HashMap::new();
+            for c in attribute.captures_iter(&declaration[2]) {
+                if attributes
+                    .insert(
+                        c[1].to_string(),
+                        c.get(2).or_else(|| c.get(3)).unwrap().as_str().to_string(),
+                    )
+                    .is_some()
+                {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                break;
+            }
+            let number = |key: &str| attributes.get(key).and_then(|v| v.parse::<u64>().ok());
+            let (Some(offset), Some(size)) = (number("offset"), number("size")) else {
+                valid = false;
+                break;
+            };
+            if attributes.get("field").map(String::as_str)
+                != Some(format!(".{field_name}").as_str())
+                || number("field_offset") != Some(offset)
+                || number("field_size") != Some(size)
+                || number("array_base").is_some_and(|v| v != base)
+                || number("array_elem_size").is_some_and(|v| v != stride)
+            {
+                valid = false;
+                break;
+            }
+            let field = Field {
+                name: field_name.into(),
+                offset,
+                size,
+                type_name: attributes.get("type").cloned(),
+            };
+            if fields.insert(field_name.to_string(), field).is_some() {
+                valid = false;
+                break;
+            }
+        }
+        let fields: Vec<_> = fields.into_values().collect();
+        if !valid || array_layout::validate_fields(&fields, stride).is_err() {
+            continue;
+        }
+        if nodes.values().all(|n| {
+            fields.iter().any(|f| {
+                n.field == format!(".{}", f.name)
+                    && f.offset == n.field_offset
+                    && f.size == n.field_size
+            })
+        }) {
+            matches.push((name.to_string(), fields));
+        }
+    }
+    if matches.len() != 1 {
+        return Err(format!(
+            "expected one complete structure field graph, matched {}",
+            matches.len()
+        ));
+    }
+    Ok(matches.remove(0))
+}
+
+fn mapped_candidate(
+    nodes: &HashMap<String, ParsedNode>,
+    edges: &[Edge],
+    bounds: &[u64],
+    order: &[usize],
+    layout: Layout,
+    k: f64,
+    g: f64,
+    gamma: f64,
+    line: u64,
+) -> Result<EvaluatedCandidate, String> {
+    let mut addresses = HashMap::new();
+    for (name, node) in nodes {
+        let field = node.field.strip_prefix('.').ok_or("missing member name")?;
+        let delta = node
+            .offset
+            .checked_sub(node.field_offset)
+            .ok_or("member offset underflow")?;
+        if array_layout::add(delta, node.byte_size)? > node.field_size {
+            return Err("member access overrun".into());
+        }
+        let mut linear = 0u64;
+        for &axis in order {
+            if node.indices[axis] >= bounds[axis] {
+                return Err("array index out of bounds".into());
+            }
+            linear = linear
+                .checked_mul(bounds[axis])
+                .and_then(|v| v.checked_add(node.indices[axis]))
+                .ok_or("linear index overflow")?;
+        }
+        let address = layout.address(field, linear, delta)?;
+        array_layout::add(address, node.byte_size)?;
+        addresses.insert(name.as_str(), address);
+    }
+    let (score, edge_count) = score_candidate(nodes, edges, line, k, g, gamma, |n| {
+        addresses[n.name.as_str()]
+    });
+    if !score.is_finite() {
+        return Err("nonfinite candidate score".into());
+    }
+    let split: Vec<_> = layout
+        .split_fields
+        .iter()
+        .map(|s| format!(".{s}"))
+        .collect();
+    let field = if split.len() == 1 {
+        Some(split[0].clone())
+    } else {
+        None
+    };
+    let field_stride = field
+        .as_ref()
+        .map(|f| layout.fields[f.trim_start_matches('.')].stride);
+    let action = match layout.organization() {
+        "soa" => "full_soa",
+        "partial_soa" => "partial_soa",
+        _ => "axis_permutation",
+    };
+    let element_stride = layout
+        .fields
+        .iter()
+        .find(|(name, _)| !layout.split_fields.contains(*name))
+        .map(|(_, p)| p.stride)
+        .unwrap_or(0);
+    Ok(EvaluatedCandidate {
+        name: format!("{}:{:?}:{order:?}", action, layout.split_fields),
+        action: action.into(),
+        dimension: None,
+        field,
+        score,
+        edge_count,
+        axis_order: order.to_vec(),
+        element_stride,
+        field_stride,
+        layout: Some(layout),
+    })
+}
+
+fn better_index(
+    candidates: &[EvaluatedCandidate],
+    indices: &[usize],
+    tolerance: f64,
+) -> Option<usize> {
+    let maximum = indices
+        .iter()
+        .map(|&i| candidates[i].score)
+        .max_by(f64::total_cmp)?;
+    indices
+        .iter()
+        .copied()
+        .filter(|&i| maximum - candidates[i].score <= tolerance)
+        .min_by(|&a, &b| {
+            let key = |i: usize| {
+                let c = &candidates[i];
+                (
+                    c.layout.as_ref().map_or(u64::MAX, |l| l.bytes),
+                    c.layout.as_ref().map_or(0, |l| l.split_fields.len()),
+                    &c.axis_order,
+                    &c.name,
+                )
+            };
+            key(a).cmp(&key(b))
+        })
+}
+
+// Evaluate all singleton seeds, greedily add the best improving member, and
+// always include full SoA. Subsets and axis orders are cached, not searched twice.
+fn split_candidates(
+    candidates: &mut Vec<EvaluatedCandidate>,
+    nodes: &HashMap<String, ParsedNode>,
+    edges: &[Edge],
+    bounds: &[u64],
+    orders: &[Vec<usize>],
+    fields: &[Field],
+    base: u64,
+    stride: u64,
+    k: f64,
+    g: f64,
+    gamma: f64,
+    line: u64,
+) -> Result<(), String> {
+    let instances = bounds
+        .iter()
+        .try_fold(1u64, |a, b| a.checked_mul(*b))
+        .ok_or("instance count overflow")?;
+    let all: BTreeSet<_> = fields.iter().map(|f| f.name.clone()).collect();
+    let tolerance = 1e-6
+        * candidates
+            .iter()
+            .find(|c| c.action == "keep")
+            .ok_or("missing baseline")?
+            .score
+            .abs()
+            .max(1.0);
+    let mut visited = BTreeSet::new();
+    let mut evaluate_set = |set: &BTreeSet<String>,
+                            candidates: &mut Vec<EvaluatedCandidate>|
+     -> Result<Vec<usize>, String> {
+        if !visited.insert(set.clone()) {
+            return Ok(candidates
+                .iter()
+                .enumerate()
+                .filter(|(_, c)| c.layout.as_ref().is_some_and(|l| l.split_fields == *set))
+                .map(|(i, _)| i)
+                .collect());
+        }
+        let layout = array_layout::construct(base, instances, stride, fields, set, line)?;
+        let mut ids = Vec::new();
+        for order in orders {
+            ids.push(candidates.len());
+            candidates.push(mapped_candidate(
+                nodes,
+                edges,
+                bounds,
+                order,
+                layout.clone(),
+                k,
+                g,
+                gamma,
+                line,
+            )?);
+        }
+        Ok(ids)
+    };
+    let mut singles = Vec::new();
+    for field in fields {
+        singles.extend(evaluate_set(
+            &BTreeSet::from([field.name.clone()]),
+            candidates,
+        )?);
+    }
+    evaluate_set(&all, candidates)?;
+    let mut current =
+        better_index(candidates, &singles, tolerance).ok_or("missing singleton candidates")?;
+    loop {
+        let selected = candidates[current]
+            .layout
+            .as_ref()
+            .ok_or("missing split layout")?
+            .split_fields
+            .clone();
+        if selected.len() == all.len() {
+            break;
+        }
+        let mut expansions = Vec::new();
+        for name in all.difference(&selected) {
+            let mut next = selected.clone();
+            next.insert(name.clone());
+            expansions.extend(evaluate_set(&next, candidates)?);
+        }
+        let next =
+            better_index(candidates, &expansions, tolerance).ok_or("missing greedy extension")?;
+        if candidates[next].score <= candidates[current].score + tolerance {
+            break;
+        }
+        current = next;
+    }
+    Ok(())
 }
 
 fn ordered_index(n: &ParsedNode, bounds: &[u64], order: &[usize]) -> u64 {
@@ -124,15 +435,10 @@ where
 }
 
 fn align_up(value: u64, alignment: u64) -> u64 {
-    if value == 0 {
-        0
-    } else {
-        ((value - 1) / alignment + 1) * alignment
-    }
-}
-
-fn json_escape(value: &str) -> String {
-    value.replace('\\', "\\\\").replace('"', "\\\"")
+    array_layout::align_up(value, alignment).unwrap_or_else(|error| {
+        eprintln!("Error: {error}");
+        std::process::exit(1);
+    })
 }
 
 fn main() {
@@ -152,6 +458,8 @@ fn main() {
         || gamma_cli <= 0.0
         || !alpha_cli.is_finite()
         || !beta_cli.is_finite()
+        || alpha_cli < 0.0
+        || beta_cli < 0.0
     {
         eprintln!("Error: invalid scoring parameters");
         std::process::exit(1);
@@ -594,6 +902,35 @@ fn main() {
     let mut candidates: Vec<EvaluatedCandidate> = Vec::new();
     let orders = candidate_orders(array_dims);
     let is_struct_array = nodes.values().any(|n| n.field.starts_with('.'));
+    let source = if is_struct_array {
+        Some(
+            complete_fields(Path::new(dot_file), &nodes, struct_size).unwrap_or_else(|error| {
+                eprintln!("Error: complete field input: {error}");
+                std::process::exit(1);
+            }),
+        )
+    } else {
+        None
+    };
+    let array_base = nodes.values().next().unwrap().base_address;
+    let instances = array_bounds
+        .iter()
+        .try_fold(1u64, |a, b| a.checked_mul(*b))
+        .unwrap_or_else(|| {
+            eprintln!("Error: array instance count overflow");
+            std::process::exit(1);
+        });
+    if nodes.values().any(|n| {
+        n.base_address != array_base
+            || (n.elem_size != 0 && n.elem_size != struct_size)
+            || n.indices[..array_dims]
+                .iter()
+                .zip(array_bounds)
+                .any(|(index, bound)| index >= bound)
+    }) {
+        eprintln!("Error: inconsistent array geometry or index out of bounds");
+        std::process::exit(1);
+    }
     for order in &orders {
         let is_current = order == &orders[0];
         let (score, edge_count) = score_candidate(
@@ -628,6 +965,20 @@ fn main() {
             axis_order: order.clone(),
             element_stride: struct_size,
             field_stride: None,
+            layout: source.as_ref().map(|(_, fields)| {
+                array_layout::construct(
+                    array_base,
+                    instances,
+                    struct_size,
+                    fields,
+                    &BTreeSet::new(),
+                    memoryline,
+                )
+                .unwrap_or_else(|error| {
+                    eprintln!("Error: baseline layout: {error}");
+                    std::process::exit(1);
+                })
+            }),
         });
     }
 
@@ -657,64 +1008,40 @@ fn main() {
                 axis_order: order.clone(),
                 element_stride: padded_stride,
                 field_stride: None,
+                layout: source.as_ref().map(|(_, fields)| {
+                    array_layout::construct(
+                        align_up(array_base, memoryline),
+                        instances,
+                        padded_stride,
+                        fields,
+                        &BTreeSet::new(),
+                        memoryline,
+                    )
+                    .unwrap_or_else(|error| {
+                        eprintln!("Error: padded layout: {error}");
+                        std::process::exit(1);
+                    })
+                }),
             });
         }
 
-        let total_elements: u64 = array_bounds.iter().product();
-        let mut field_spans: HashMap<String, u64> = HashMap::new();
-        for n in nodes.values() {
-            if n.offset < n.field_offset || n.offset - n.field_offset + n.byte_size > n.field_size {
-                eprintln!("Error: access outside declared field for '{}'", n.name);
-                std::process::exit(1);
-            }
-            if let Some(previous) = field_spans.insert(n.field.clone(), n.field_size) {
-                if previous != n.field_size {
-                    eprintln!("Error: inconsistent field size for '{}'", n.field);
-                    std::process::exit(1);
-                }
-            }
-        }
-        let mut fields: Vec<_> = field_spans.keys().cloned().collect();
-        fields.sort();
-        for selected_field in &fields {
-            let field_span = field_spans[selected_field];
-            let aos_base = align_up(field_span.saturating_mul(total_elements), memoryline)
-                .saturating_add(memoryline);
-            for order in &orders {
-                let (score, edge_count) = score_candidate(
-                    &nodes,
-                    &edges,
-                    memoryline,
-                    alpha_cli,
-                    beta_cli,
-                    gamma_cli,
-                    |n| {
-                        let index = ordered_index(n, array_bounds, order);
-                        if &n.field == selected_field {
-                            align_up(n.base_address, memoryline)
-                                + index * field_span
-                                + suffix_offsets[&n.suffix]
-                                - n.field_offset
-                        } else {
-                            align_up(n.base_address, memoryline)
-                                + aos_base
-                                + index * struct_size
-                                + *suffix_offsets.get(&n.suffix).unwrap_or(&0)
-                        }
-                    },
-                );
-                candidates.push(EvaluatedCandidate {
-                    name: format!("partial-soa:{}:{:?}", selected_field, order),
-                    action: "partial_soa".to_string(),
-                    dimension: None,
-                    field: Some(selected_field.clone()),
-                    score,
-                    edge_count,
-                    axis_order: order.clone(),
-                    element_stride: struct_size,
-                    field_stride: Some(field_span),
-                });
-            }
+        let (_, fields) = source.as_ref().unwrap();
+        if let Err(error) = split_candidates(
+            &mut candidates,
+            &nodes,
+            &edges,
+            array_bounds,
+            &orders,
+            fields,
+            array_base,
+            struct_size,
+            alpha_cli,
+            beta_cli,
+            gamma_cli,
+            memoryline,
+        ) {
+            eprintln!("Error: split layout search: {error}");
+            std::process::exit(1);
         }
     }
 
@@ -734,20 +1061,25 @@ fn main() {
     // they dominate the score, "keep" would be a misleading verdict, so report
     // the conflict instead.  Cross-line traffic is not required to be smaller:
     // strided threads normally produce far more of it.
-    let conflict_dominates =
-        same_line_conflicts > 0 && !w_sums.is_empty() && w_sums[0] < 0.0;
+    let conflict_dominates = same_line_conflicts > 0 && !w_sums.is_empty() && w_sums[0] < 0.0;
     let report_conflict_only = array_dims == 1 && !is_struct_array && conflict_dominates;
 
+    if candidates.iter().any(|c| !c.score.is_finite()) {
+        eprintln!("Error: nonfinite candidate score");
+        std::process::exit(1);
+    }
     let current_index = candidates.iter().position(|c| c.action == "keep").unwrap();
     let current_score = candidates[current_index].score;
-    let best_index = candidates
+    let tolerance = 1e-6 * current_score.abs().max(1.0);
+    let applicable: Vec<_> = candidates
         .iter()
         .enumerate()
         .filter(|(_, c)| c.edge_count > 0)
-        .max_by(|(_, a), (_, b)| a.score.partial_cmp(&b.score).unwrap())
-        .map(|(i, _)| i);
+        .map(|(i, _)| i)
+        .collect();
+    let best_index = better_index(&candidates, &applicable, tolerance);
     let selected_index = match best_index {
-        Some(i) if candidates[i].score > 0.0 && candidates[i].score > current_score + 1e-9 => i,
+        Some(i) if candidates[i].score > current_score + tolerance => i,
         _ => current_index,
     };
     let selected = &candidates[selected_index];
@@ -759,12 +1091,12 @@ fn main() {
     } else if selected_index == current_index {
         (
             "keep",
-            "no evaluated candidate has a positive improvement over the current layout",
+            "no evaluated candidate improves the current layout beyond tolerance",
         )
     } else {
         (
             selected.action.as_str(),
-            "full-graph candidate re-evaluation found a positive improvement",
+            "full-graph candidate re-evaluation found an improvement over baseline tolerance",
         )
     };
     let (action, reason) = if report_conflict_only && action == "keep" {
@@ -786,7 +1118,8 @@ fn main() {
     } else {
         0
     };
-    let elements_per_line = if stride_mod_line == 0 && struct_size > 0 && struct_size <= memoryline {
+    let elements_per_line = if stride_mod_line == 0 && struct_size > 0 && struct_size <= memoryline
+    {
         memoryline / struct_size
     } else {
         0
@@ -817,104 +1150,52 @@ fn main() {
         None => "null".to_string(),
     };
 
+    let candidate_json = |c: &EvaluatedCandidate| {
+        json!({
+            "name":c.name,"action":c.action,"dimension":c.dimension.map(|d|format!("dim{d}")),
+            "field":c.field,"score":c.score,"edges":c.edge_count,"axis_order":c.axis_order,
+            "element_stride":c.element_stride,"field_stride":c.field_stride,
+            "physical_layout":c.layout.as_ref().map(Layout::to_json),
+        })
+    };
+    let selected_fields: Vec<_> = selected
+        .layout
+        .as_ref()
+        .map(|l| l.split_fields.iter().map(|f| format!(".{f}")).collect())
+        .unwrap_or_default();
+    let mut document = json!({
+        "schema_version":3,"source":dot_file,"current_dimension":format!("dim{current_dim}"),
+        "selected_dimension":selected.dimension.map(|d|format!("dim{d}")),
+        "selected_field":selected.field,"selected_fields":selected_fields,
+        "action":action,"reason":reason,"current_score":current_score,"selected_score":selected.score,
+        "axis_order":selected.axis_order,"element_stride":selected.element_stride,"field_stride":selected.field_stride,
+        "parameters":{"k":alpha_cli,"g":beta_cli,"gamma":gamma_cli,"line":memoryline},
+        "bounds":array_bounds,"structure":source.as_ref().map(|(name,_)|name),
+        "source_fields":source.as_ref().map(|(_,fields)|array_layout::fields_json(fields)),
+        "physical_layout":selected.layout.as_ref().map(Layout::to_json),
+        "search":{"method":if is_struct_array{"singletons_greedy_addition_and_full_soa"}else{"axis_candidates"},"global_optimum":false,"candidate_count":candidates.len(),
+                  "placement_policy":"fixed_base_streams_line_aligned_residual_keeps_slots"},
+        "candidates":candidates.iter().map(candidate_json).collect::<Vec<_>>(),
+    });
+    if is_struct_array {
+        document["alignment"] = json!({"array_base":array_base_address,"base_mod_line":base_mod_line,"line_size":memoryline,
+            "element_stride":struct_size,"stride_mod_line":stride_mod_line,"elements_per_line":elements_per_line,
+            "straddles":base_mod_line!=0||stride_mod_line!=0,"same_line_conflicts":same_line_conflicts,
+            "cross_line_conflicts":cross_line_conflicts,"margin_over_instance_padding":margin_over_instance_padding.parse::<f64>().ok(),
+            "remedy":if alignment_remedies.is_empty(){"none; every element owns whole cache lines".into()}else{alignment_remedies.join("; ")}});
+    }
     let decision_file = dot_file.replace(".dot", ".decision.json");
-    if let Ok(mut f) = File::create(&decision_file) {
-        let _ = writeln!(f, "{{");
-        let _ = writeln!(f, "  \"schema_version\": 2,");
-        let _ = writeln!(f, "  \"source\": \"{}\",", json_escape(dot_file));
-        let _ = writeln!(f, "  \"current_dimension\": \"dim{}\",", current_dim);
-        match selected.dimension {
-            Some(d) => {
-                let _ = writeln!(f, "  \"selected_dimension\": \"dim{}\",", d);
-            }
-            None => {
-                let _ = writeln!(f, "  \"selected_dimension\": null,");
-            }
-        }
-        match &selected.field {
-            Some(field) => {
-                let _ = writeln!(f, "  \"selected_field\": \"{}\",", json_escape(field));
-            }
-            None => {
-                let _ = writeln!(f, "  \"selected_field\": null,");
-            }
-        }
-        let _ = writeln!(f, "  \"action\": \"{}\",", action);
-        let _ = writeln!(f, "  \"reason\": \"{}\",", reason);
-        let _ = writeln!(f, "  \"current_score\": {},", current_score);
-        let _ = writeln!(f, "  \"selected_score\": {},", selected.score);
-        let _ = writeln!(f, "  \"axis_order\": {:?},", selected.axis_order);
-        let _ = writeln!(f, "  \"element_stride\": {},", selected.element_stride);
-        let _ = writeln!(
-            f,
-            "  \"field_stride\": {},",
-            selected
-                .field_stride
-                .map(|s| s.to_string())
-                .unwrap_or_else(|| "null".into())
-        );
-        if is_struct_array {
-            let _ = writeln!(
-                f,
-                "  \"alignment\": {{\"array_base\": {}, \"base_mod_line\": {}, \"line_size\": {}, \"element_stride\": {}, \"stride_mod_line\": {}, \"elements_per_line\": {}, \"straddles\": {}, \"same_line_conflicts\": {}, \"cross_line_conflicts\": {}, \"margin_over_instance_padding\": {}, \"remedy\": \"{}\"}},",
-                array_base_address,
-                base_mod_line,
-                memoryline,
-                struct_size,
-                stride_mod_line,
-                elements_per_line,
-                base_mod_line != 0 || stride_mod_line != 0,
-                same_line_conflicts,
-                cross_line_conflicts,
-                margin_over_instance_padding,
-                json_escape(&if alignment_remedies.is_empty() {
-                    "none; every element owns whole cache lines".to_string()
-                } else {
-                    alignment_remedies.join("; ")
-                })
-            );
-        }
-        let _ = writeln!(f, "  \"candidates\": [");
-        for (index, candidate) in candidates.iter().enumerate() {
-            let comma = if index + 1 == candidates.len() {
-                ""
-            } else {
-                ","
-            };
-            let dimension = candidate
-                .dimension
-                .map(|d| format!("\"dim{}\"", d))
-                .unwrap_or_else(|| "null".to_string());
-            let field = candidate
-                .field
-                .as_ref()
-                .map(|s| format!("\"{}\"", json_escape(s)))
-                .unwrap_or_else(|| "null".to_string());
-            let _ = writeln!(
-                f,
-                "    {{\"name\":\"{}\",\"action\":\"{}\",\"dimension\":{},\"field\":{},\"score\":{},\"edges\":{},\"axis_order\":{:?},\"element_stride\":{},\"field_stride\":{}}}{}",
-                json_escape(&candidate.name),
-                candidate.action,
-                dimension,
-                field,
-                candidate.score,
-                candidate.edge_count,
-                candidate.axis_order,
-                candidate.element_stride,
-                candidate
-                    .field_stride
-                    .map(|s| s.to_string())
-                    .unwrap_or_else(|| "null".into()),
-                comma
-            );
-        }
-        let _ = writeln!(f, "  ]");
-        let _ = writeln!(f, "}}");
-    } else {
-        eprintln!(
-            "Error: failed to create structured decision '{}'.",
-            decision_file
-        );
+    let temporary = format!("{decision_file}.tmp-{}", std::process::id());
+    let result = serde_json::to_vec_pretty(&document)
+        .map_err(|e| e.to_string())
+        .and_then(|bytes| {
+            std::fs::write(&temporary, bytes)
+                .and_then(|_| std::fs::rename(&temporary, &decision_file))
+                .map_err(|e| e.to_string())
+        });
+    if let Err(error) = result {
+        let _ = std::fs::remove_file(&temporary);
+        eprintln!("Error: writing decision {decision_file}: {error}");
         std::process::exit(1);
     }
 }
@@ -931,5 +1212,99 @@ mod tests {
         let name_re = Regex::new(r#"^([^\[]+)((?:\[\d+\])+)(.*)$"#).unwrap();
         let name = "global_2d[0][0]";
         assert!(name_re.is_match(name));
+    }
+
+    #[test]
+    fn greedy_search_selects_two_streams_and_keeps_competing_writes_in_aos() {
+        let fields: Vec<_> = [("a", 0), ("b", 64), ("c", 128), ("cold", 136)]
+            .into_iter()
+            .map(|(name, offset)| Field {
+                name: name.into(),
+                offset,
+                size: 8,
+                type_name: Some("long".into()),
+            })
+            .collect();
+        let mut nodes = HashMap::new();
+        for field in fields.iter().filter(|f| f.name != "cold") {
+            for index in 0..2 {
+                let name = format!("arr[{index}].{}", field.name);
+                nodes.insert(
+                    name.clone(),
+                    ParsedNode {
+                        name,
+                        base: "arr".into(),
+                        indices: vec![index],
+                        suffix: format!(".{}", field.name),
+                        offset: field.offset,
+                        dims: vec![2],
+                        elem_size: 192,
+                        byte_size: 8,
+                        base_address: 0,
+                        field: format!(".{}", field.name),
+                        field_offset: field.offset,
+                        field_size: 8,
+                    },
+                );
+            }
+        }
+        let edges: Vec<_> = [("a", 0.0, 10.0), ("b", 0.0, 10.0), ("c", 10.0, 0.0)]
+            .into_iter()
+            .map(|(field, a, b)| Edge {
+                u: format!("arr[0].{field}"),
+                v: format!("arr[1].{field}"),
+                a,
+                b,
+                same_line: 0,
+                cross_line: 0,
+            })
+            .collect();
+        let original = array_layout::construct(0, 2, 192, &fields, &BTreeSet::new(), 64).unwrap();
+        let mut baseline =
+            mapped_candidate(&nodes, &edges, &[2], &[0], original, 1.0, 15.0, 10.0, 64).unwrap();
+        baseline.action = "keep".into();
+        assert_eq!(baseline.score, 3.0);
+        let mut candidates = vec![baseline];
+        split_candidates(
+            &mut candidates,
+            &nodes,
+            &edges,
+            &[2],
+            &[vec![0]],
+            &fields,
+            0,
+            192,
+            1.0,
+            15.0,
+            10.0,
+            64,
+        )
+        .unwrap();
+        let best = better_index(
+            &candidates,
+            &(0..candidates.len()).collect::<Vec<_>>(),
+            1e-6,
+        )
+        .unwrap();
+        let selected = &candidates[best];
+        assert_eq!(selected.action, "partial_soa");
+        assert_eq!(
+            selected.layout.as_ref().unwrap().split_fields,
+            BTreeSet::from(["a".into(), "b".into()])
+        );
+        assert_eq!(selected.score, 21.0);
+        let layout = selected.layout.as_ref().unwrap();
+        assert_eq!(layout.fields["c"].stride, 192);
+        assert_eq!(layout.fields["cold"].offset, 136);
+        assert!(
+            candidates
+                .iter()
+                .any(|c| c.action == "full_soa" && c.score == -130.0)
+        );
+        let mut identities = BTreeSet::new();
+        for c in &candidates {
+            let layout = c.layout.as_ref().unwrap();
+            assert!(identities.insert((layout.split_fields.clone(), c.axis_order.clone())));
+        }
     }
 }

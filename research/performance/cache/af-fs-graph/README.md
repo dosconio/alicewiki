@@ -1,5 +1,7 @@
 # 202609\-AF\_FS统一流图表示
 
+20261206 name this project: `unigmanal` (unifying graph memory analysis)
+
 ## 当前实现状态（以源码为准）
 
 当前主链已经实现：LLVM 全访存插桩、六列 CSV Trace、DWARF 地址解析、带时间窗的逻辑访问图、

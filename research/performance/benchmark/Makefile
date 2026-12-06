@@ -4,6 +4,9 @@ affspath = $(awiki_path)/research/performance/cache/af-fs-graph
 PASS_SO ?= $(affspath)/field_analysis/build/FieldAnalysis.so
 RUNTIME_LIB ?= $(affspath)/field_analysis/build/runtime/libaffinity.a
 DBG_VIEWTYPE ?= dbg-viewtype
+CONFLICT_RESOLVER ?= $(affspath)/conflict_resolver/target/debug/conflict_resolver
+DETAIL ?= 0
+REPORT_ARGS = $(if $(filter 1 true yes,$(DETAIL)),--detail,)
 # Keep clang/opt/llvm-link on ONE LLVM installation; a newer clang emits
 # debug metadata that an older llvm-link rejects.
 LLVM_PREFIX ?=
@@ -94,13 +97,21 @@ opt: $(TRACE) $(BIN)
 		$(affspath)/package_simple/target/debug/package_simple graph.dot $(PARAMS); \
 	fi
 	
+report: SHELL := /bin/bash
 report:
-	@mkdir -p $(REPORTDIR)
-	@{ \
+	@if [ ! -x "$(CONFLICT_RESOLVER)" ]; then \
+		printf '%s\n' "未找到 conflict_resolver：$(CONFLICT_RESOLVER)" \
+			"请在 $(affspath)/conflict_resolver 执行 cargo build，或指定 CONFLICT_RESOLVER。" >&2; \
+		exit 1; \
+	fi
+	@mkdir -p "$(REPORTDIR)"
+	@set -o pipefail; { \
 		echo "run: src=$(SRCS) trace=$(TRACE) ($$(wc -l < $(TRACE) 2>/dev/null || echo 0) 行) k=$(K) g=$(G) gamma=$(GAMMA) line=$(LINE) window=$(TAU)ns"; \
 		echo; \
-		DBG_VIEWTYPE=$(DBG_VIEWTYPE) python $(affspath)/summarize.py .; \
-	} | tee $(REPORT)
+		DBG_VIEWTYPE="$(DBG_VIEWTYPE)" python "$(affspath)/summarize.py" . $(REPORT_ARGS) || exit $$?; \
+		echo; \
+		"$(CONFLICT_RESOLVER)" . --k "$(K)" --g "$(G)" --gamma "$(GAMMA)" --line "$(LINE)" $(REPORT_ARGS) || exit $$?; \
+	} 2>&1 | tee "$(REPORT)"
 
 sum: report
 

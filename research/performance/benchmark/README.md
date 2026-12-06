@@ -23,6 +23,28 @@ make awiki_path=/workspace/Ascend-env/alicewiki SRCS=test_fields2.cpp verify
 LLVM 插件和运行时默认从 `$(affspath)/field_analysis/build` 读取；外部 DWARF 工具可用
 `DBG_VIEWTYPE=/path/to/dbg-viewtype` 覆盖。
 
+`sum`（与 `report` 相同）在原报告后调用 Rust `conflict_resolver`，为每个结构体数组
+追加原布局、仅字段重排、数组转置/转SoA和组合变换的四行比较表，同时列出轴序、步长及空间占用。
+`summarier` 统一搜索普通转置、多字段 partial-SoA 和完整 SoA；评价器直接回放它的最佳决策，
+再将同一策略应用到建议字段布局并复算，不重复搜索，也不保证组合全局最优。
+它读取 `opt` 已生成的产物，不重新采样。使用前先构建两个 debug 程序：
+
+```bash
+cargo build --manifest-path ../cache/af-fs-graph/summarier/Cargo.toml
+cargo build --manifest-path ../cache/af-fs-graph/conflict_resolver/Cargo.toml
+```
+
+从旧版本升级时，在输入产物目录执行 `make opt sum`，重新生成包含完整布局的 schema 3 判决；
+无需重新采集 Trace。之后可单独执行 `make sum`。默认程序路径为
+`$(affspath)/conflict_resolver/target/debug/conflict_resolver`，可通过
+`CONFLICT_RESOLVER=/path/to/conflict_resolver` 覆盖，也可以指定已构建的 release 版本。
+评价参数来自同一次 make 调用的 `K/G/GAMMA/LINE`，应与生成现有产物时一致。
+输出及诊断会保存到 `reports/$(TAG).txt`；评价失败时 make 返回失败，报告仍保留。
+报告入口使用 `/bin/bash` 的 `pipefail`，不会由 `tee` 掩盖失败状态。
+
+默认报告保留各维度编号、类型、尺寸、决策、四方案比较表及推荐布局；省略维度权重诊断、逐字段流步长、搜索说明和物理分区明细。
+执行 `make sum DETAIL=1` 可显示完整报告；直接运行 `summarize.py` 或 `conflict_resolver` 时使用 `--detail`。
+
 `verify` 只统计报告中的动作数量；严格的数学与格式回归在
 `cache/af-fs-graph/test/run_all_tests.py`。
 
