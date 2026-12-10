@@ -1,0 +1,10 @@
+AGENTS.md
+
+/build/
+/.build/
+/out/
+/.vs/
+/frame/**/bin/
+/frame/**/obj/
+/frame/**/.vs/
+*.csproj.user

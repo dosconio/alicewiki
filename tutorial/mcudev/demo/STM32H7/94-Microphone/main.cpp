@@ -565,7 +565,7 @@ static bool ConfigureCaptureBlock(SAI_Block& block, bool receiver) {
 		.setSlotNumber(2).setSlotActive(3);
 	// 沿用 92-AudioPlay 已验证的显式分频，避免自动计算覆盖 MCKDIV。
 	block.setAudioFreq(0).setMckDiv(12);
-	if (!block.canMode()) return false;
+	if (!block.setMode()) return false;
 	block[SAIReg::IMR] = 0;
 	block[SAIReg::CLRFR] = 0x77;
 	block[SAIReg::CR2].setof(SAI_xCR2_FFLUSH_Pos);

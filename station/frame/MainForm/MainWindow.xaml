@@ -1,0 +1,15 @@
+﻿<Window x:Class="Alicewiki.Frame.MainForm"
+	xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+	xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+	Title="Alicewiki Workstation" Height="450" Width="800"
+	WindowStartupLocation="CenterScreen">
+	<DockPanel>
+		<StatusBar DockPanel.Dock="Bottom">
+			<TextBlock Text="{Binding StatusText}" />
+		</StatusBar>
+		<Grid>
+			<TextBlock Text="Hello, Alicewiki Workstation!"
+				HorizontalAlignment="Center" VerticalAlignment="Center" FontSize="24" />
+		</Grid>
+	</DockPanel>
+</Window>

@@ -1,0 +1,16 @@
+﻿<Window x:Class="Alicewiki.Frame.WaitForm"
+	xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+	xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+	Title="Alicewiki Workstation — 等待" Height="250" Width="440"
+	ResizeMode="NoResize" WindowStartupLocation="CenterScreen">
+	<Grid Margin="24">
+		<Grid.RowDefinitions>
+			<RowDefinition Height="Auto" />
+			<RowDefinition Height="Auto" />
+			<RowDefinition Height="*" />
+		</Grid.RowDefinitions>
+		<TextBlock Text="{Binding StatusText}" FontSize="24" />
+		<ProgressBar Grid.Row="1" Height="4" Margin="0,16,0,16" IsIndeterminate="True" />
+		<TextBlock Grid.Row="2" Text="{Binding WaitingDetail}" TextWrapping="Wrap" />
+	</Grid>
+</Window>
