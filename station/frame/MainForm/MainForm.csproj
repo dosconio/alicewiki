@@ -9,4 +9,7 @@
 	<RootNamespace>Alicewiki.Frame</RootNamespace>
   </PropertyGroup>
 
+	<ItemGroup>
+		<PackageReference Include="System.IO.Ports" Version="10.0.0" />
+	</ItemGroup>
 </Project>

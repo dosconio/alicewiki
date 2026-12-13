@@ -12,6 +12,9 @@
 设计
 - 通信：在Windows上，通过管道建立通信 `\\.\pipe\AlicewikiStation`
 
+未来引入：
+- 动态引脚管理：STM32CubeMX 只能静态配置引脚。本上位机计划支持动态配置引脚和动态模拟JTAG/SWD调试器接管各种外设。让用户通过Hosted脚本协调外设
+
 ### frame
 
 MainForm: 主窗体
